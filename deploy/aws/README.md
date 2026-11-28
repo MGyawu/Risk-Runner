@@ -349,6 +349,8 @@ Enter plain values, with no `https://`, quotes or trailing spaces. `DOMAIN` must
 - To redeploy without a code change, go to Actions → Deploy to AWS → **Run workflow** on `main`.
   The server reads Parameter Store only during a deploy, so redeploy after changing any parameter.
 - The server's output appears in the "Server output" group of the *Deploy through SSM Run Command* step.
+- To undo a change, revert it on `main` and push; the workflow deploys the reverted version.
+  Undoing the RDS and Lambda change has extra steps: see [Roll back](#roll-back-if-something-is-wrong).
 - To rotate the ingest or API token: `put` the new value, redeploy, then update every place that
   uses it (`RISK_RUNNER_TOKEN` secrets in scanned repos, the dashboard's Token button). If you
   use serverless ingestion, redeploy that stack too ([part H](#h-serverless-ingestion-lambda)),
@@ -707,33 +709,36 @@ does the move: it creates the database, copies the data, deploys the new server 
 serverless stack. The old database volume stays on the instance, untouched, so you can roll back.
 
 ### 1. Allow the workflow to do it (once, in CloudShell)
-The role from step 9 can only send commands to the instance. Give it the new permissions and
-let it deploy from the branch you're trying. Leave `BRANCH=…` out once the change is merged.
+The role from step 9 can only send commands to the instance. Give it the new permissions:
 
 ```bash
-git clone -b feat/serverless-ingest https://github.com/GITHUB_OWNER/Risk-Runner.git ~/Risk-Runner-next
+git clone https://github.com/GITHUB_OWNER/Risk-Runner.git ~/Risk-Runner
 ```
 
+(If `~/Risk-Runner` already exists in CloudShell, run `cd ~/Risk-Runner && git pull` instead.)
+
 ```bash
-cd ~/Risk-Runner-next && AWS_REGION=REGION INSTANCE_ID=INSTANCE_ID GITHUB_OWNER=GITHUB_OWNER BRANCH=feat/serverless-ingest ./deploy/aws/bootstrap-permissions.sh
+cd ~/Risk-Runner && AWS_REGION=REGION INSTANCE_ID=INSTANCE_ID GITHUB_OWNER=GITHUB_OWNER ./deploy/aws/bootstrap-permissions.sh
 ```
 
 It ends with `Done. Role ARN: …`. It may list the inline policy you pasted in step 9; that one is
 now covered by `RiskRunnerDeploySsm` and can be deleted.
 
-### 2. Run the workflow from the branch
-GitHub → Risk-Runner → Actions → **Deploy to AWS** → **Run workflow** → Branch:
-`feat/serverless-ingest` → **Run workflow**. It takes about 20 minutes the first time:
+To try a branch before merging it, clone that branch (`git clone -b BRANCH …`) and add
+`BRANCH=BRANCH` to the command, then run the workflow on that branch. Rerun the command without
+`BRANCH=` afterwards so only `main` can deploy. While a branch is deployed, a push to `main`
+puts `main`'s version back on the server.
+
+### 2. Run the workflow
+GitHub → Risk-Runner → Actions → **Deploy to AWS** → **Run workflow** on `main` (a push to
+`main` does the same). It takes about 20 minutes the first time:
 
 | Job | What it does | Typical time |
 |---|---|---|
 | `database` | Creates the RDS database and the `RDS_MASTER_PASSWORD` / `RISK_RUNNER_DATABASE_URL` parameters | ~10 min first time |
 | `migrate` | On the instance: dumps the old Postgres container and restores it into RDS, then prints row counts from both. Skips if RDS already has data. | ~1 min |
-| `deploy` | Checks out the branch on the instance, starts the new version (no Postgres container) and runs the health check | ~5 min |
+| `deploy` | Checks out the commit on the instance, starts the new version (no Postgres container) and runs the health check | ~5 min |
 | `deploy-ingest` | Deploys the Lambda stack. The run's **Summary** shows the ingest URL | ~5 min |
-
-**While you're testing, don't push to `main`.** That runs `main`'s version of the workflow,
-which puts the old version back on the server (the same as a rollback, below).
 
 Check the result:
 - The `migrate` job's *Server output* shows the row counts (old | RDS); they should match.
@@ -744,7 +749,7 @@ In a scanned repository: add the `RISK_RUNNER_INGEST_URL` secret with the comman
 Summary, and change its upload step to
 
 ```yaml
-uses: GITHUB_OWNER/Risk-Runner/action@feat/serverless-ingest   # ingest-url isn't on main yet
+uses: GITHUB_OWNER/Risk-Runner/action@main
 with:
   ingest-url: ${{ secrets.RISK_RUNNER_INGEST_URL }}
   token: ${{ secrets.RISK_RUNNER_TOKEN }}
@@ -754,16 +759,11 @@ with:
 Push to its default branch and check the upload step's log and the dashboard. Repositories that
 still use `server-url` keep working.
 
-### 4. Merge
-When you're happy: merge the branch (the push to `main` runs the workflow again; every job
-finds nothing to change), change test repositories back to `action@main`, and rerun step 1
-**without** `BRANCH=…` so only `main` can deploy.
-
 ### Doing it by hand instead
 The same scripts work without the workflow, one at a time: `deploy/aws/database/deploy.sh` in
 CloudShell (step 5a), then on the instance (Session Manager, `sudo -iu ubuntu`, `cd ~/Risk-Runner`):
-`git fetch origin && git show origin/feat/serverless-ingest:deploy/aws/migrate-to-rds.sh | AWS_REGION=REGION bash`,
-then `git checkout feat/serverless-ingest && AWS_REGION=REGION ./deploy/deploy.sh`, and part H
+`git fetch origin && git show origin/main:deploy/aws/migrate-to-rds.sh | AWS_REGION=REGION bash`,
+then `git checkout main && git pull && AWS_REGION=REGION ./deploy/deploy.sh`, and part H
 step 2 for the Lambda stack.
 
 To look inside the RDS database from the instance:
@@ -779,13 +779,29 @@ docker run --rm -it --network host postgres:17 psql "$PGURL"
 Then for example `select count(*) from findings;`.
 
 ### Roll back if something is wrong
-Actions → **Deploy to AWS** → **Run workflow** → Branch: `main`. (Before merging, `main` still
-has the old version.) This starts the old Postgres container again on its untouched volume. Anything uploaded while
-running on RDS isn't in it; rerun those scans. Change test repos back to `action@main` and
-`server-url`. The RDS database and the `risk-runner-ingest` stack can stay (they cost money) or
-be deleted (see part G). To try again later, just run the workflow on the branch again: the
-`migrate` job skips the copy because RDS already has data, so anything uploaded to the old
-database after the first copy stays there.
+Revert the change on `main`: on GitHub, open the merged pull request and click **Revert**, then
+merge the revert pull request. Or from a clone:
+
+```bash
+git checkout main && git pull && git log --merges --oneline -5
+```
+
+```bash
+git revert -m 1 MERGE_COMMIT_SHA && git push origin main
+```
+
+The push runs the old workflow, which starts the old Postgres container again.
+- **Moved from the older setup:** the container uses its untouched volume, so it has the data
+  from before the move. Anything uploaded while on RDS isn't in it; rerun those scans.
+- **Fresh install** (no old volume): it starts empty, and needs a `/risk-runner/POSTGRES_PASSWORD`
+  parameter (`put POSTGRES_PASSWORD "$(openssl rand -hex 24)"`).
+- Change scanned repositories that use `ingest-url` back to `server-url`.
+- The RDS database and the `risk-runner-ingest` stack keep running and cost money. Delete them
+  as in part G if you won't come back to them.
+- To bring the change back later, revert the revert commit (`git revert REVERT_COMMIT_SHA`).
+  Merging the old branch again does nothing, because Git treats its commits as already merged.
+  When rerun, the `migrate` job skips the copy because RDS already has data, so anything uploaded
+  to the old database after the first copy stays there.
 
 ### Clean up once you're sure
 After a week or two on RDS, on the instance:
