@@ -267,7 +267,11 @@ IAM → Identity providers → Add provider → **OpenID Connect**:
 If the console shows a *Get thumbprint* button, click it. If the provider is already listed,
 don't add a second one.
 
-### 8. Create the deploy role
+### 8. Create the deploy role and give it permissions
+**Role already exists** (from an earlier setup)? Skip to the **Permissions** bullet below. It
+still has to run: it adds the permissions this version needs, and points them at the current
+instance.
+
 IAM → Roles → Create role → trusted entity type **Web identity** → provider
 `token.actions.githubusercontent.com` (only listed after step 7), audience `sts.amazonaws.com`.
 Some console versions also ask for a GitHub organization, repository and branch. Fill them in
@@ -293,13 +297,19 @@ permissions and create the role as `RiskRunnerGitHubDeploy`. Then:
   ```bash
   cd ~/Risk-Runner && AWS_REGION=REGION INSTANCE_ID=INSTANCE_ID GITHUB_OWNER=GITHUB_OWNER ./deploy/aws/bootstrap-permissions.sh
   ```
-  It fills in the IDs itself, rewrites the trust policy (only `main` of your repo) and attaches
-  three inline policies: SSM commands to this one instance
-  ([deploy-role-policy.json](deploy-role-policy.json)), the database stack
-  ([database/deploy-role-policy.json](database/deploy-role-policy.json)) and the serverless stack
-  ([serverless/deploy-role-policy.json](serverless/deploy-role-policy.json)). Rerun it whenever
-  those files change. To check what was saved:
-  `aws iam get-role-policy --role-name RiskRunnerGitHubDeploy --policy-name RiskRunnerDeploySsm --query PolicyDocument`.
+  It fills in the IDs itself, rewrites the trust policy (only `main` of your repo) and creates
+  or updates three inline policies on the role. You don't create these by hand:
+
+  | Inline policy | From | Lets the workflow |
+  |---|---|---|
+  | `RiskRunnerDeploySsm` | [deploy-role-policy.json](deploy-role-policy.json) | Send deploy commands to this one instance |
+  | `RiskRunnerDeployDatabase` | [database/deploy-role-policy.json](database/deploy-role-policy.json) | Create and update the RDS database stack |
+  | `RiskRunnerDeployIngest` | [serverless/deploy-role-policy.json](serverless/deploy-role-policy.json) | Deploy the serverless ingest stack |
+
+  Rerun it whenever those files change or the instance is replaced. If the role still has a
+  policy pasted by hand in an earlier setup (for example `RiskRunnerDeploy`), the script lists
+  it; delete it, since `RiskRunnerDeploySsm` replaces it. Check with
+  `aws iam list-role-policies --role-name RiskRunnerGitHubDeploy`.
   The workflow can't do this itself: it signs in as this role, and a role can't give itself
   permissions.
 
@@ -538,6 +548,7 @@ inside the GitHub runner and scans `localhost`.
 | `deploy.sh`: *"Missing parameter /risk-runner/DOMAIN"* (or another name) | The parameters are in a different region, or that one wasn't saved. On the instance: `aws ssm get-parameters-by-path --region REGION --path /risk-runner --query 'Parameters[].Name'`. An empty list means a region mismatch: recreate the parameters in the right region and delete the others. |
 | `deploy.sh`: AccessDenied reading parameters | The instance role's inline policy has the wrong region or account ID, or a placeholder left in it. |
 | `deploy.sh`: *"Missing parameter /risk-runner/RISK_RUNNER_DATABASE_URL"* | The database hasn't been created in this region yet. Run the workflow; its `database` job creates it (step 10). |
+| Workflow: *"assumed-role/RiskRunnerGitHubDeploy/GitHubActions is not authorized to perform: ec2:DescribeInstances"* (or another `rds:`, `cloudformation:`, `lambda:` action) | The permissions script hasn't run for this setup, or ran for another region or instance. `aws iam list-role-policies --role-name RiskRunnerGitHubDeploy` should list `RiskRunnerDeploySsm`, `RiskRunnerDeployDatabase` and `RiskRunnerDeployIngest`. Run step 8's **Permissions** bullet, then re-run the failed jobs. |
 | `database` job: *"risk-runner already exists"* | A database with that name was created outside the stack (for example in the console). Delete or rename it, or import it into the stack, then rerun. |
 | `database` job: AccessDenied | The deploy role is missing the database policy. Rerun `bootstrap-permissions.sh`. |
 | App unhealthy; its log (`docker compose -f docker-compose.aws.yml logs risk-runner --tail 80`) shows *"connection timed out"* to the RDS host | The database allows the instance's **first** security group. If you changed the instance's security groups, rerun the workflow so the stack picks up the new one. |
