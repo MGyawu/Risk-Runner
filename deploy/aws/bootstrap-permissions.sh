@@ -34,10 +34,10 @@ fi
 aws ec2 describe-instances --instance-ids "$INSTANCE_ID" --query 'Reservations[0].Instances[0].InstanceId' --output text >/dev/null ||
   { echo "Instance $INSTANCE_ID not found in $AWS_REGION" >&2; exit 1; }
 aws iam get-role --role-name "$ROLE_NAME" --query Role.Arn --output text >/dev/null ||
-  { echo "Role $ROLE_NAME not found. Create it first (deploy/aws/README.md, step 9)." >&2; exit 1; }
+  { echo "Role $ROLE_NAME not found. Create it first (deploy/aws/README.md, step 8)." >&2; exit 1; }
 PROVIDER="arn:aws:iam::$ACCOUNT_ID:oidc-provider/token.actions.githubusercontent.com"
 aws iam get-open-id-connect-provider --open-id-connect-provider-arn "$PROVIDER" >/dev/null ||
-  { echo "GitHub OIDC provider missing. Create it first (deploy/aws/README.md, step 8)." >&2; exit 1; }
+  { echo "GitHub OIDC provider missing. Create it first (deploy/aws/README.md, step 7)." >&2; exit 1; }
 
 refs=("refs/heads/main")
 [ -n "$BRANCH" ] && refs+=("refs/heads/$BRANCH")
@@ -67,7 +67,7 @@ done
 others="$(aws iam list-role-policies --role-name "$ROLE_NAME" --query 'PolicyNames' --output text | tr '\t' '\n' |
   grep -vxE 'RiskRunnerDeploySsm|RiskRunnerDeployDatabase|RiskRunnerDeployIngest' || true)"
 if [ -n "$others" ]; then
-  echo "The role also has these inline policies (probably the one pasted by hand in step 9; now redundant):"
+  echo "The role also has these inline policies (probably the one pasted by hand in step 8; now redundant):"
   echo "$others" | sed 's/^/  /'
 fi
 echo "Done. Role ARN: $(aws iam get-role --role-name "$ROLE_NAME" --query Role.Arn --output text)"
