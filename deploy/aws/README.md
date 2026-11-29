@@ -1,8 +1,10 @@
 # Deploying Risk Runner to AWS
 
-One EC2 instance runs Caddy (HTTPS), Risk Runner and Postgres with
-[docker-compose.aws.yml](../../docker-compose.aws.yml). After a one-time setup, every push to
-`main` is tested and deployed by [.github/workflows/deploy-aws.yml](../../.github/workflows/deploy-aws.yml):
+One EC2 instance runs Caddy (HTTPS) and the Risk Runner web app with
+[docker-compose.aws.yml](../../docker-compose.aws.yml). The data lives in **Amazon RDS for
+PostgreSQL**, so it survives the instance. Optionally, scanner reports are ingested by **Lambda**
+instead of the web server ([part H](#h-serverless-ingestion-lambda)). After a one-time setup,
+every push to `main` is tested and deployed by [.github/workflows/deploy-aws.yml](../../.github/workflows/deploy-aws.yml):
 
 ```
 push to main ─▶ CI tests ─▶ GitHub OIDC token ─▶ AWS role (no stored keys)
@@ -11,7 +13,14 @@ push to main ─▶ CI tests ─▶ GitHub OIDC token ─▶ AWS role (no stored
                          EC2: git checkout <sha> ─▶ deploy/deploy.sh
                               reads secrets from SSM Parameter Store (KMS-encrypted)
                               docker compose up --build ─▶ health check
+
+GitHub Actions scans ──▶ EC2 web app ─────────────────────────┐
+         or (part H) ──▶ API Lambda ─▶ S3 ─▶ SQS ─▶ Lambda ────┴─▶ RDS PostgreSQL
 ```
+
+**Already running the older single-server setup** (Postgres in a container on the instance)?
+Follow [I. Moving an existing deployment to RDS and Lambda](#i-moving-an-existing-deployment-to-rds-and-lambda)
+instead of part A.
 
 Contents: [Lessons learned](#lessons-learned-things-to-watch-out-for) ·
 [A. One-time setup](#a-one-time-setup) ·
@@ -20,7 +29,9 @@ Contents: [Lessons learned](#lessons-learned-things-to-watch-out-for) ·
 [D. Field test with Juice Shop](#d-field-test-with-owasp-juice-shop) ·
 [E. What to check](#e-what-to-check) ·
 [F. Troubleshooting](#f-troubleshooting) ·
-[G. Pausing, tearing down and rebuilding](#g-pausing-tearing-down-and-rebuilding)
+[G. Pausing, tearing down and rebuilding](#g-pausing-tearing-down-and-rebuilding) ·
+[H. Serverless ingestion](#h-serverless-ingestion-lambda) ·
+[I. Moving an existing deployment](#i-moving-an-existing-deployment-to-rds-and-lambda)
 
 ## Before you start
 
@@ -33,7 +44,7 @@ Replace these everywhere they appear, in commands and in the JSON policy files:
 | `REGION` | `us-east-2` | Region selector, top right of the AWS console |
 | `ACCOUNT_ID` | 12 digits | Account menu, top right of the AWS console |
 | `GITHUB_OWNER` | your GitHub user or org | Your repository URL |
-| `OWNER_ID`, `REPO_ID` | numeric GitHub IDs | See step 9 |
+| `OWNER_ID`, `REPO_ID` | numeric GitHub IDs | See step 8 |
 | `INSTANCE_ID` | `i-0abc…` | EC2 → Instances (after step 3) |
 | `YOUR_DOMAIN` | `riskrunner.example.com` | Chosen in step 4 |
 
@@ -52,9 +63,9 @@ running commands there.
 
 | Where | Used for |
 |---|---|
-| **CloudShell** (or your machine with the AWS CLI signed in) | Parameter Store (step 5), IAM checks, troubleshooting |
-| **The instance**, through EC2 → Connect → **Session Manager** | Cloning and the first deploy (steps 6–7), container logs |
-| **GitHub** (website or `gh`) | Repository variables (step 10) and secrets in scanned repos (section C) |
+| **CloudShell** (or your machine with the AWS CLI signed in) | Parameter Store (step 5), the permissions script (step 8), IAM checks, troubleshooting |
+| **The instance**, through EC2 → Connect → **Session Manager** | Cloning (step 6), container logs |
+| **GitHub** (website or `gh`) | Repository variables (step 9) and secrets in scanned repos (section C) |
 
 CloudShell is a separate AWS-hosted machine, not your server. Anything you clone or run there
 doesn't affect the instance.
@@ -97,10 +108,15 @@ for them as you go. [F. Troubleshooting](#f-troubleshooting) has the fix for eac
 
 **Secrets and the server**
 - **Generated secrets change every time you run the commands.** Rerunning the step 5 block
-  creates new tokens and a new database password. A new `POSTGRES_PASSWORD` after the first
-  deploy locks the app out of its own database. Rerun only the line you mean to change.
+  creates new tokens. Rerun only the line you mean to change.
+- **Let the scripts own the database settings.** `RDS_MASTER_PASSWORD` and
+  `RISK_RUNNER_DATABASE_URL` are written by `deploy/aws/database/deploy.sh`. Changing the password
+  in the RDS console, or editing the URL by hand, locks the app out. To change the password, `put`
+  a new `RDS_MASTER_PASSWORD` and run the workflow.
+- **Don't create the database in the RDS console.** The workflow creates `risk-runner` as a
+  CloudFormation stack and fails if a database with that name already exists.
 - **Parameters are read only at deploy time.** After changing one, redeploy.
-- **Run server commands on the server.** Steps 6–7 run in Session Manager on the instance (the
+- **Run server commands on the server.** Step 6 runs in Session Manager on the instance (the
   prompt shows `ubuntu@ip-…`), not in CloudShell. Paste one command at a time; two commands run
   together produce odd errors, such as git asking for a password on a public repo.
 
@@ -118,8 +134,9 @@ for them as you go. [F. Troubleshooting](#f-troubleshooting) has the fix for eac
 - **An empty dashboard usually means no token.** Click **Token** and paste the API token.
 
 **Shutting down**
-- **Stopping isn't terminating.** A stopped instance keeps its data and its Elastic IP. A
-  terminated instance loses the database.
+- **Stopping isn't terminating.** A stopped instance keeps its disk and its Elastic IP. The data
+  is in RDS, so even a terminated instance doesn't lose findings.
+- **A stopped RDS database starts again by itself after 7 days**, and is billed from then on.
 - **Disable the deploy workflow before stopping or deleting the instance**, or every push to
   `main` produces a failed deploy. Scanned repos will also show upload warnings until their
   uploads are disabled or the server is back.
@@ -129,7 +146,7 @@ for them as you go. [F. Troubleshooting](#f-troubleshooting) has the fix for eac
 ## A. One-time setup
 
 ### 1. Push Risk-Runner to GitHub
-Push to the `main` branch. The deploy job stays skipped until step 10, so pushing early is safe.
+Push to the `main` branch. The deploy job stays skipped until step 9, so pushing early is safe.
 
 ### 2. Create the instance role
 IAM → Roles → Create role → trusted entity type **AWS service**, use case **EC2**.
@@ -182,13 +199,12 @@ certificates for it. Also, `nslookup <ip>` performs a reverse lookup and returns
 It doesn't test your hostname.
 
 ### 5. Store the secrets in Parameter Store
-In CloudShell (check the region selector first) or on your machine:
+In CloudShell:
 
 ```bash
 REGION=REGION   # your region, e.g. us-east-2
 put() { aws ssm put-parameter --region "$REGION" --type SecureString --overwrite --name "/risk-runner/$1" --value "$2"; }
 put DOMAIN YOUR_DOMAIN
-put POSTGRES_PASSWORD "$(openssl rand -hex 24)"
 put RISK_RUNNER_INGEST_TOKEN "$(openssl rand -hex 32)"
 put RISK_RUNNER_API_TOKEN "$(openssl rand -hex 32)"
 # Optional: Claude analysis
@@ -201,13 +217,13 @@ put RISK_RUNNER_API_TOKEN "$(openssl rand -hex 32)"
   `aws ssm get-parameter --region "$REGION" --with-decryption --name /risk-runner/<NAME> --query Parameter.Value --output text`.
 - **`DOMAIN` must be your real hostname from step 4.** If it's wrong, Caddy requests a
   certificate for a host that isn't your server and HTTPS fails.
-- **Set `POSTGRES_PASSWORD` once.** Postgres stores its password when the database volume is
-  first created. Changing the parameter later makes the app unable to connect. Don't rerun
-  the whole block after the first deploy; to change a single value, run just its `put` line.
+- **Don't rerun the whole block later.** It creates new tokens that scanned repos and the
+  dashboard don't know about. To change a single value, run just its `put` line.
 - Every `/risk-runner/<NAME>` parameter becomes `NAME=value` in the server's `.env`, so any
   `RISK_RUNNER_*` setting can be added the same way. Avoid `$` in values (Docker Compose expands it).
 - Check what's stored: `aws ssm get-parameters-by-path --region "$REGION" --path /risk-runner --query 'Parameters[].Name'`.
-  This should list at least `DOMAIN`, `POSTGRES_PASSWORD`, `RISK_RUNNER_INGEST_TOKEN` and `RISK_RUNNER_API_TOKEN`.
+  This should list at least `DOMAIN`, `RISK_RUNNER_INGEST_TOKEN` and `RISK_RUNNER_API_TOKEN`.
+  The first deploy adds `RDS_MASTER_PASSWORD` and `RISK_RUNNER_DATABASE_URL`; don't create those yourself.
 
 ### 6. Clone the repo on the server
 Connect with EC2 → the instance → **Connect → Session Manager → Connect**. This opens a shell on
@@ -241,18 +257,9 @@ git clone git@github.com:GITHUB_OWNER/Risk-Runner.git ~/Risk-Runner
 A public HTTPS clone never asks for a password. If git asks for one, the URL is wrong. A common
 cause is two commands pasted onto one line. Press Ctrl+C and retry.
 
-### 7. First deploy by hand
-This checks the server setup before automation gets involved. Still in the Session Manager shell, as `ubuntu`:
+That's all the instance needs. The deploy job checks out the right commit here every time.
 
-```bash
-cd ~/Risk-Runner && AWS_REGION=REGION ./deploy/deploy.sh
-```
-
-The first build takes several minutes. It should end with `Deployed.` Then open
-`https://YOUR_DOMAIN/api/health`, which should return `{"status":"ok",…}`. The first certificate
-can take a minute or two.
-
-### 8. Let GitHub sign in to AWS (OIDC provider, once per account)
+### 7. Let GitHub sign in to AWS (OIDC provider, once per account)
 IAM → Identity providers → Add provider → **OpenID Connect**:
 - Provider URL: `https://token.actions.githubusercontent.com`
 - Audience: `sts.amazonaws.com`
@@ -260,9 +267,9 @@ IAM → Identity providers → Add provider → **OpenID Connect**:
 If the console shows a *Get thumbprint* button, click it. If the provider is already listed,
 don't add a second one.
 
-### 9. Create the deploy role
+### 8. Create the deploy role
 IAM → Roles → Create role → trusted entity type **Web identity** → provider
-`token.actions.githubusercontent.com` (only listed after step 8), audience `sts.amazonaws.com`.
+`token.actions.githubusercontent.com` (only listed after step 7), audience `sts.amazonaws.com`.
 Some console versions also ask for a GitHub organization, repository and branch. Fill them in
 if shown; the policy you paste below replaces whatever the wizard generates. Add no
 permissions and create the role as `RiskRunnerGitHubDeploy`. Then:
@@ -277,14 +284,28 @@ permissions and create the role as `RiskRunnerGitHubDeploy`. Then:
   `repo:owner/repo:ref:…` or `repo:owner@OWNER_ID/repo@REPO_ID:ref:…`. Both are exact
   matches, so only workflows on `main` of your Risk-Runner repo can assume the role. Don't
   loosen it with wildcards such as `GITHUB_OWNER*`, which would also match other accounts.
-- **Add permissions → Create inline policy → JSON:** paste [deploy-role-policy.json](deploy-role-policy.json)
-  with `REGION`, `ACCOUNT_ID` and **`INSTANCE_ID`** filled in. It can only send commands to this
-  one instance. To check what was saved:
-  `aws iam get-role-policy --role-name RiskRunnerGitHubDeploy --policy-name <policy name> --query PolicyDocument`.
+- **Permissions:** in CloudShell, get the scripts (CloudShell is its own machine, separate from
+  the instance; nothing cloned here is deployed):
+  ```bash
+  git clone https://github.com/GITHUB_OWNER/Risk-Runner.git ~/Risk-Runner
+  ```
+  If `~/Risk-Runner` already exists in CloudShell, run `cd ~/Risk-Runner && git pull` instead. Then:
+  ```bash
+  cd ~/Risk-Runner && AWS_REGION=REGION INSTANCE_ID=INSTANCE_ID GITHUB_OWNER=GITHUB_OWNER ./deploy/aws/bootstrap-permissions.sh
+  ```
+  It fills in the IDs itself, rewrites the trust policy (only `main` of your repo) and attaches
+  three inline policies: SSM commands to this one instance
+  ([deploy-role-policy.json](deploy-role-policy.json)), the database stack
+  ([database/deploy-role-policy.json](database/deploy-role-policy.json)) and the serverless stack
+  ([serverless/deploy-role-policy.json](serverless/deploy-role-policy.json)). Rerun it whenever
+  those files change. To check what was saved:
+  `aws iam get-role-policy --role-name RiskRunnerGitHubDeploy --policy-name RiskRunnerDeploySsm --query PolicyDocument`.
+  The workflow can't do this itself: it signs in as this role, and a role can't give itself
+  permissions.
 
 Copy the role ARN from the top of the role's page.
 
-### 10. Configure the GitHub repo
+### 9. Configure the GitHub repo
 These are **variables**, not secrets, because none of them is sensitive. Go to Settings → Secrets
 and variables → Actions → **Variables** tab, or use `gh`:
 
@@ -298,15 +319,61 @@ gh variable set DOMAIN --body YOUR_DOMAIN
 Enter plain values, with no `https://`, quotes or trailing spaces. `DOMAIN` must match the
 `/risk-runner/DOMAIN` parameter. Setting `EC2_INSTANCE_ID` enables the deploy job.
 
+### 10. First deploy
+GitHub → Risk-Runner → Actions → **Deploy to AWS** → **Run workflow** on `main` (or push to
+`main`). The first run takes about 20 minutes:
+
+| Job | What it does the first time |
+|---|---|
+| `database` | Creates the RDS database (about 10 minutes) and the `RDS_MASTER_PASSWORD` / `RISK_RUNNER_DATABASE_URL` parameters |
+| `migrate` | Prints *nothing to migrate (fresh install)* |
+| `deploy` | Builds and starts the server on the instance, then checks `https://YOUR_DOMAIN/api/health` |
+| `deploy-ingest` | Deploys the serverless ingest stack ([part H](#h-serverless-ingestion-lambda)); the run's **Summary** shows its URL |
+
+If a job fails, fix the cause (see [F. Troubleshooting](#f-troubleshooting)) and run the workflow
+again. Every job is safe to rerun. The server's output is in the "Server output" group of the
+*Deploy through SSM Run Command* step. The first certificate can take a minute or two after the
+deploy finishes.
+
+### Deploying by hand instead (optional)
+The workflow runs these same scripts. Running them yourself first shows any setup problem
+directly in the terminal.
+
+1. **Database**, in CloudShell, with the repo cloned as in step 8 (about 10 minutes, ends with
+   `Database ready at …`):
+   ```bash
+   cd ~/Risk-Runner && AWS_REGION=REGION INSTANCE_ID=INSTANCE_ID ./deploy/aws/database/deploy.sh
+   ```
+   It creates the `risk-runner-db` CloudFormation stack: a db.t4g.micro PostgreSQL 17 database
+   named `risk-runner` in the instance's VPC, reachable only from the instance's security group,
+   encrypted, with 7-day backups and deletion protection. It also generates the password and
+   stores `/risk-runner/RDS_MASTER_PASSWORD` and `/risk-runner/RISK_RUNNER_DATABASE_URL`.
+2. **Server**, on the instance (Session Manager, `sudo -iu ubuntu`):
+   ```bash
+   cd ~/Risk-Runner && AWS_REGION=REGION ./deploy/deploy.sh
+   ```
+   The first build takes several minutes and ends with `Deployed.` Then open
+   `https://YOUR_DOMAIN/api/health`, which should return `{"status":"ok",…}`.
+3. **Serverless ingest:** [part H, step 2](#2-deploying-it-by-hand-optional).
+
+Later workflow runs find these already in place and leave them as they are.
+
 ## B. Deploying
 
-- Push to `main`. **CI** runs the tests, then **Deploy to AWS** deploys that exact commit and runs a health check.
+- Push to `main`. **CI** runs the tests, then **Deploy to AWS** updates the database stack,
+  deploys that exact commit to the server (with a health check) and deploys the serverless
+  ingest stack. Each job does nothing when there's nothing to change.
 - To redeploy without a code change, go to Actions → Deploy to AWS → **Run workflow** on `main`.
   The server reads Parameter Store only during a deploy, so redeploy after changing any parameter.
 - The server's output appears in the "Server output" group of the *Deploy through SSM Run Command* step.
+- To undo a change, revert it on `main` and push; the workflow deploys the reverted version.
+  Undoing the RDS and Lambda change has extra steps: see [Roll back](#roll-back-if-something-is-wrong).
 - To rotate the ingest or API token: `put` the new value, redeploy, then update every place that
-  uses it (`RISK_RUNNER_TOKEN` secrets in scanned repos, the dashboard's Token button). Don't
-  rotate `POSTGRES_PASSWORD` this way (see step 5).
+  uses it (`RISK_RUNNER_TOKEN` secrets in scanned repos, the dashboard's Token button). If you
+  use serverless ingestion, redeploy that stack too ([part H](#h-serverless-ingestion-lambda)),
+  since the Lambda gets the token at deploy time.
+- To change the database password: `put RDS_MASTER_PASSWORD "$(openssl rand -hex 24)"`, then run
+  the workflow. The `database` job changes it in RDS and updates the URL; the later jobs pick it up.
 
 Open `https://YOUR_DOMAIN`, click **Token** (top right), and paste the `RISK_RUNNER_API_TOKEN`
 value. Until you do, the dashboard stays empty, because the read API requires the token.
@@ -334,6 +401,9 @@ In the scanned repository, go to Settings → Secrets and variables → Actions 
 
 Use the ingest token here, not the API token. Paste only the 64 hex characters, with no quotes,
 spaces or line breaks, and copy it from the region your server uses.
+
+With [serverless ingestion](#h-serverless-ingestion-lambda), also add `RISK_RUNNER_INGEST_URL`
+(the stack's ingest URL) and pass it to the upload step as `ingest-url`. The token stays the same.
 
 ### 2. Make the workflow produce a report and upload it
 Having the secrets isn't enough. Each scan job needs to:
@@ -467,7 +537,11 @@ inside the GitHub runner and scans `localhost`.
 | `git clone` asks for a password | The URL is malformed (often two commands pasted together) or the repo is private. Ctrl+C, then see step 6. |
 | `deploy.sh`: *"Missing parameter /risk-runner/DOMAIN"* (or another name) | The parameters are in a different region, or that one wasn't saved. On the instance: `aws ssm get-parameters-by-path --region REGION --path /risk-runner --query 'Parameters[].Name'`. An empty list means a region mismatch: recreate the parameters in the right region and delete the others. |
 | `deploy.sh`: AccessDenied reading parameters | The instance role's inline policy has the wrong region or account ID, or a placeholder left in it. |
-| App unhealthy after changing `POSTGRES_PASSWORD` | Put the old value back. Otherwise the database volume must be recreated, which deletes all data. |
+| `deploy.sh`: *"Missing parameter /risk-runner/RISK_RUNNER_DATABASE_URL"* | The database hasn't been created in this region yet. Run the workflow; its `database` job creates it (step 10). |
+| `database` job: *"risk-runner already exists"* | A database with that name was created outside the stack (for example in the console). Delete or rename it, or import it into the stack, then rerun. |
+| `database` job: AccessDenied | The deploy role is missing the database policy. Rerun `bootstrap-permissions.sh`. |
+| App unhealthy; its log (`docker compose -f docker-compose.aws.yml logs risk-runner --tail 80`) shows *"connection timed out"* to the RDS host | The database allows the instance's **first** security group. If you changed the instance's security groups, rerun the workflow so the stack picks up the new one. |
+| App log: *"password authentication failed"* | The URL and the RDS password don't match, usually after a change in the RDS console. Rerun the workflow: the `database` job sets both from `RDS_MASTER_PASSWORD`. |
 | Deploy workflow: *"Could not assume role with OIDC: Not authorized to perform sts:AssumeRoleWithWebIdentity"* | The trust policy doesn't match what GitHub sent. In the deploy region, open CloudTrail → Event history → Event name `AssumeRoleWithWebIdentity`. The event's `userIdentity.userName` is the exact `sub` GitHub sent; make the trust policy match it. Also check the provider ARN, the audience and the `AWS_DEPLOY_ROLE_ARN` variable. |
 | Deploy workflow: *"not authorized to perform: ssm:SendCommand … because no identity-based policy allows"* | The deploy role's inline policy still says `INSTANCE_ID` (or has the wrong region or account). Fill it in and save. |
 | Health check: *"TLS connect error … tlsv1 alert internal error"* | Caddy has no certificate yet. On the instance, run `docker compose -f docker-compose.aws.yml logs caddy --tail 100`. A *"Timeout during connect"* for a different hostname or IP means `/risk-runner/DOMAIN` is wrong: fix it and redeploy. A timeout for your own IP means ports 80/443 are blocked. *rateLimited* means a Let's Encrypt limit: switch to `….nip.io` (update the parameter and the variable, then redeploy). If the log shows the certificate is still being obtained, wait and rerun. |
@@ -479,9 +553,20 @@ inside the GitHub runner and scans `localhost`.
 
 ## G. Pausing, tearing down and rebuilding
 
-Rough monthly costs: about $15 for a running t3.small, about $1.60 for the 20 GB disk, and
-about $3.60 for the public IPv4 address (billed whether or not the instance is running).
-Parameters, IAM roles and the OIDC provider are free.
+Rough monthly costs (us-east-1 list prices):
+
+| Item | Per month |
+|---|---|
+| EC2 t3.small, running | ~$15 |
+| EC2 20 GB disk | ~$1.60 |
+| Public IPv4 address (billed even while the instance is stopped) | ~$3.60 |
+| RDS db.t4g.micro, Single-AZ, running (free tier covers it on eligible accounts) | ~$11.70 |
+| RDS 20 GB storage and backups | ~$2.30 |
+| Serverless ingestion (Lambda, SQS, S3, API), at about 1,000 uploads | under $1 |
+
+Parameters, IAM roles, the OIDC provider and the S3 gateway endpoint are free. Without the
+Postgres container, a smaller instance (t3.micro, ~$7.60) may be enough. The frontend build on a
+1 GB instance can run out of memory, so add swap if you try it.
 
 ### Pause (keeps all data and settings)
 
@@ -490,25 +575,33 @@ Parameters, IAM roles and the OIDC provider are free.
 2. Optionally disable the scan workflows in scanned repositories. Otherwise their uploads warn,
    or fail if `fail-on-error` is set.
 3. EC2 → the instance → Instance state → **Stop**. Don't terminate it.
+4. RDS → the database → Actions → **Stop temporarily**. RDS starts it again after 7 days, so
+   repeat this weekly or take a snapshot and delete it for longer pauses.
 
-While paused, you pay only for the disk and the Elastic IP, about $5 a month.
+While paused, you pay only for the EC2 disk, the Elastic IP and the RDS storage, about $7 a month.
 
 **Resume:**
-1. EC2 → Instance state → **Start**. The Elastic IP, hostname, certificate and database are all
-   kept, and the containers restart on their own.
+1. RDS → the database → Actions → **Start**, and wait until it's *Available*. Then EC2 →
+   Instance state → **Start**. The Elastic IP, hostname, certificate and data are all kept, and
+   the containers restart on their own.
 2. After a minute or two, check `https://YOUR_DOMAIN/api/health`.
 3. Re-enable the **Deploy to AWS** workflow and run it once, which deploys any commits pushed
    while paused. Re-enable any scan workflows you disabled.
 
 ### Tear down but keep the setup reusable (about $0 a month)
 
-This deletes the server and its database: findings, triage decisions and business context.
+This deletes the server and the database: findings, triage decisions and business context.
 Findings come back on the next scans; triage decisions and business context must be re-entered.
 
 1. Disable the **Deploy to AWS** workflow (or unset `EC2_INSTANCE_ID` so the deploy job skips).
-2. EC2 → the instance → Instance state → **Terminate**.
-3. EC2 → Elastic IPs → select it → Actions → **Release Elastic IP addresses**.
-4. Keep the parameters, both IAM roles and the OIDC provider. They cost nothing and make
+2. If you use serverless ingestion: CloudFormation → `risk-runner-ingest` → **Delete**. Empty its
+   reports bucket first if the delete stops on it.
+3. EC2 → the instance → Instance state → **Terminate**.
+4. EC2 → Elastic IPs → select it → Actions → **Release Elastic IP addresses**.
+5. RDS → the database → Modify → turn off deletion protection → Apply immediately. Then
+   CloudFormation → `risk-runner-db` → **Delete**. A final snapshot is taken automatically (about
+   $0.095 per GB-month; delete it under RDS → Snapshots when you no longer need it).
+6. Keep the parameters, both IAM roles and the OIDC provider. They cost nothing and make
    rebuilding quick.
 
 **Rebuild later:**
@@ -516,11 +609,14 @@ Findings come back on the next scans; triage decisions and business context must
 2. The IP is new, so update the hostname. With your own domain, point the A record at the new
    IP. With sslip.io or nip.io, the hostname changes: update the `/risk-runner/DOMAIN` parameter
    and the `DOMAIN` variable, and `RISK_RUNNER_URL` in scanned repositories.
-3. Update `INSTANCE_ID` in the deploy role's inline policy and the `EC2_INSTANCE_ID` variable.
-4. Steps 6–7: clone and deploy by hand. The existing `POSTGRES_PASSWORD` is fine, because the
-   database is created fresh.
-5. Re-enable the **Deploy to AWS** workflow. The tokens are unchanged, so the scanned
-   repositories' `RISK_RUNNER_TOKEN` and your dashboard Token still work.
+3. Step 6: clone the repo on the new instance.
+4. Update the `EC2_INSTANCE_ID` variable and rerun `bootstrap-permissions.sh` (step 8) with the new `INSTANCE_ID`.
+5. Re-enable the **Deploy to AWS** workflow and run it on `main` (step 10). It creates the
+   database again and deploys the server and the serverless stack. The tokens are unchanged, so
+   the scanned repositories' `RISK_RUNNER_TOKEN` and your dashboard Token still work.
+6. To get the old data back, restore the final snapshot afterwards (RDS → Snapshots → Restore
+   creates a separate database; copy the data over with `pg_dump`/`pg_restore` as in
+   `deploy/aws/migrate-to-rds.sh`).
 
 ### Remove everything
 
@@ -529,6 +625,211 @@ Tear down as above, then:
   ```bash
   aws ssm delete-parameters --region REGION --names $(aws ssm get-parameters-by-path --region REGION --path /risk-runner --query 'Parameters[].Name' --output text)
   ```
+- Delete the `risk-runner-artifacts-ACCOUNT_ID-REGION` S3 bucket (serverless deploy packages).
 - Delete both IAM roles and, if nothing else uses it, the `token.actions.githubusercontent.com` identity provider.
-- Delete the `AWS_REGION`, `AWS_DEPLOY_ROLE_ARN`, `EC2_INSTANCE_ID` and `DOMAIN` variables.
-- Remove the `RISK_RUNNER_URL` and `RISK_RUNNER_TOKEN` secrets and the upload steps from scanned repositories.
+- Delete the `AWS_REGION`, `AWS_DEPLOY_ROLE_ARN`, `EC2_INSTANCE_ID`, `DOMAIN` and `SERVERLESS_INGEST` variables.
+- Remove the `RISK_RUNNER_URL`, `RISK_RUNNER_INGEST_URL` and `RISK_RUNNER_TOKEN` secrets and the upload steps from scanned repositories.
+
+## H. Serverless ingestion (Lambda)
+
+Optional. Reports go from GitHub Actions to S3 and are processed by Lambda, so uploads don't
+depend on the web server and large reports (up to 50 MB) never pass through it.
+
+```
+Action ─POST /uploads─▶ API Lambda ─▶ presigned S3 upload        (no VPC, never touches the DB)
+Action ─report─▶ S3 reports/ ─▶ SQS ─▶ processor Lambda ─▶ RDS    (in the VPC, no internet)
+Action ─GET /uploads/{id}─▶ API Lambda ─▶ result (score, counts)  (polls up to 2 minutes)
+```
+
+- The stack is [serverless/template.yaml](serverless/template.yaml): an S3 bucket (private,
+  encrypted, files kept 90 days), an SQS queue with a dead-letter queue (3 attempts), two Lambda
+  functions, an HTTP API, an S3 gateway endpoint (free) and a security group rule that lets the
+  processor reach RDS.
+- The processor has no internet access, so it doesn't fetch CVE intel. The web server checks
+  every 10 minutes for CVEs without intel (`RISK_RUNNER_PENDING_ENRICHMENT_MINUTES`) and
+  enriches them. No NAT gateway (about $33 a month) is needed.
+- At most two reports are processed at once. Reports for the same repository wait for each
+  other (a database lock), so lifecycle changes don't conflict.
+- The web server's `POST /api/v1/ingest` keeps working, and you can ingest while the dashboard is
+  in use. Uploads to either one share the same lock, so a web upload and a Lambda upload for one
+  repository also take turns. Repos can move over one at a time.
+
+Uses the RDS database named `risk-runner` that the workflow creates (step 10).
+
+### 1. Deploy it
+The **Deploy to AWS** workflow deploys the stack on every run (the `deploy-ingest` job). Its
+summary page shows the ingest URL and the `gh secret set` command for step 3. To skip it, set
+`gh variable set SERVERLESS_INGEST --body false`.
+
+The script reads `RISK_RUNNER_DATABASE_URL` and `RISK_RUNNER_INGEST_TOKEN` from Parameter Store,
+finds the VPC, subnets and security group from the RDS instance, builds the Lambda package and
+deploys the `risk-runner-ingest` stack. The first deploy takes about 5 minutes. If you change the
+ingest token or the database URL, run the workflow again: the functions get both values at
+deploy time.
+
+### 2. Deploying it by hand (optional)
+From CloudShell, with the repo cloned as in step 8:
+
+```bash
+curl -LsSf https://astral.sh/uv/install.sh | sh && source ~/.local/bin/env
+```
+
+```bash
+cd ~/Risk-Runner && git pull && AWS_REGION=REGION ./deploy/aws/serverless/deploy.sh
+```
+
+It ends with `Deployed. Ingest URL: https://abc123.execute-api.REGION.amazonaws.com`.
+
+### 3. Point scanned repositories at it
+In each scanned repository, add the secret and the `ingest-url` input:
+
+```bash
+gh secret set RISK_RUNNER_INGEST_URL --repo OWNER/REPO --body https://abc123.execute-api.REGION.amazonaws.com
+```
+
+```yaml
+- name: Upload to Risk Runner
+  if: always()
+  uses: GITHUB_OWNER/Risk-Runner/action@main
+  with:
+    ingest-url: ${{ secrets.RISK_RUNNER_INGEST_URL }}
+    token: ${{ secrets.RISK_RUNNER_TOKEN }}
+    report: trivy.json
+```
+
+When `ingest-url` is set, `server-url` isn't needed. The step log looks the same as before. If
+processing takes longer than `wait-seconds` (default 120), the step reports the upload as queued
+and the results appear on the dashboard when they're done.
+
+### 4. Check it
+- The upload step logs `Risk Runner: … Repository risk score: …` and the dashboard shows the scan.
+- Logs: CloudWatch → Log groups → `/aws/lambda/risk-runner-ingest-api` and `…-processor`.
+- Failed messages: SQS → `risk-runner-ingest-dlq` → Send and receive messages → Poll. It should be empty.
+
+### Troubleshooting
+
+| Symptom | Cause and fix |
+|---|---|
+| `deploy.sh`: *"Missing parameter /risk-runner/…"* | Run step 5 for that parameter, in this region. |
+| `deploy.sh`: *"DBInstanceNotFound"* | The database isn't named `risk-runner`, or it's in another region. Set `DB_INSTANCE_ID=<name>` before the command. |
+| `deploy.sh`: *"uv: command not found"* | Run the uv install line, or `source ~/.local/bin/env` in a new CloudShell session. |
+| Stack fails on `S3GatewayEndpoint`: *"route table … already has a route with destination-prefix-list-id"* | The VPC already has an S3 gateway endpoint for some route tables. Add those route tables to it instead (VPC → Endpoints), then rerun. |
+| Upload warning: *"ingest endpoint rejected the upload: {"detail":"Invalid or missing bearer token"}"* | `RISK_RUNNER_TOKEN` doesn't match the token the stack was deployed with. If you rotated it, rerun `deploy.sh`. |
+| Upload stays *queued*; processor log shows a timeout connecting to RDS | The processor's security group rule is missing. Rerun `deploy.sh`. If the database has several security groups, check that the first one listed in RDS is attached to it. |
+| Upload stays *queued*; processor log is empty | Check the queue (messages in flight or in the DLQ) and that the bucket's event notification points at the queue (S3 → bucket → Properties → Event notifications). |
+| Upload warning: *"report was rejected: …"* | The report isn't a supported format. Same causes as a 422 from the web server. |
+| CVEs show no EPSS/KEV for a while | Expected for up to 10 minutes after a Lambda ingest. Check the web server's log for *"Enriching N new CVEs"*. |
+
+## I. Moving an existing deployment to RDS and Lambda
+
+For a server set up with the older guide (Postgres in a container on the instance). The workflow
+does the move: it creates the database, copies the data, deploys the new server and the
+serverless stack. The old database volume stays on the instance, untouched, so you can roll back.
+
+### 1. Allow the workflow to do it (once, in CloudShell)
+The role from step 8 can only send commands to the instance. Give it the new permissions:
+
+```bash
+git clone https://github.com/GITHUB_OWNER/Risk-Runner.git ~/Risk-Runner
+```
+
+(If `~/Risk-Runner` already exists in CloudShell, run `cd ~/Risk-Runner && git pull` instead.)
+
+```bash
+cd ~/Risk-Runner && AWS_REGION=REGION INSTANCE_ID=INSTANCE_ID GITHUB_OWNER=GITHUB_OWNER ./deploy/aws/bootstrap-permissions.sh
+```
+
+It ends with `Done. Role ARN: …`. It may list the inline policy you pasted in step 8; that one is
+now covered by `RiskRunnerDeploySsm` and can be deleted.
+
+To try a branch before merging it, clone that branch (`git clone -b BRANCH …`) and add
+`BRANCH=BRANCH` to the command, then run the workflow on that branch. Rerun the command without
+`BRANCH=` afterwards so only `main` can deploy. While a branch is deployed, a push to `main`
+puts `main`'s version back on the server.
+
+### 2. Run the workflow
+GitHub → Risk-Runner → Actions → **Deploy to AWS** → **Run workflow** on `main` (a push to
+`main` does the same). It takes about 20 minutes the first time:
+
+| Job | What it does | Typical time |
+|---|---|---|
+| `database` | Creates the RDS database and the `RDS_MASTER_PASSWORD` / `RISK_RUNNER_DATABASE_URL` parameters | ~10 min first time |
+| `migrate` | On the instance: dumps the old Postgres container and restores it into RDS, then prints row counts from both. Skips if RDS already has data. | ~1 min |
+| `deploy` | Checks out the commit on the instance, starts the new version (no Postgres container) and runs the health check | ~5 min |
+| `deploy-ingest` | Deploys the Lambda stack. The run's **Summary** shows the ingest URL | ~5 min |
+
+Check the result:
+- The `migrate` job's *Server output* shows the row counts (old | RDS); they should match.
+- The dashboard still shows your repositories, findings, triage decisions and business context.
+
+### 3. Try serverless ingestion on one repository
+In a scanned repository: add the `RISK_RUNNER_INGEST_URL` secret with the command from the run's
+Summary, and change its upload step to
+
+```yaml
+uses: GITHUB_OWNER/Risk-Runner/action@main
+with:
+  ingest-url: ${{ secrets.RISK_RUNNER_INGEST_URL }}
+  token: ${{ secrets.RISK_RUNNER_TOKEN }}
+  report: …
+```
+
+Push to its default branch and check the upload step's log and the dashboard. Repositories that
+still use `server-url` keep working.
+
+### Doing it by hand instead
+The same scripts work without the workflow, one at a time: `deploy/aws/database/deploy.sh` in
+CloudShell ([Deploying by hand](#deploying-by-hand-instead-optional)), then on the instance (Session Manager, `sudo -iu ubuntu`, `cd ~/Risk-Runner`):
+`git fetch origin && git show origin/main:deploy/aws/migrate-to-rds.sh | AWS_REGION=REGION bash`,
+then `git checkout main && git pull && AWS_REGION=REGION ./deploy/deploy.sh`, and part H
+step 2 for the Lambda stack.
+
+To look inside the RDS database from the instance:
+
+```bash
+PGURL=$(aws ssm get-parameter --region REGION --with-decryption --name /risk-runner/RISK_RUNNER_DATABASE_URL --query Parameter.Value --output text | sed 's/+psycopg//')
+```
+
+```bash
+docker run --rm -it --network host postgres:17 psql "$PGURL"
+```
+
+Then for example `select count(*) from findings;`.
+
+### Roll back if something is wrong
+Revert the change on `main`: on GitHub, open the merged pull request and click **Revert**, then
+merge the revert pull request. Or from a clone:
+
+```bash
+git checkout main && git pull && git log --merges --oneline -5
+```
+
+```bash
+git revert -m 1 MERGE_COMMIT_SHA && git push origin main
+```
+
+The push runs the old workflow, which starts the old Postgres container again.
+- **Moved from the older setup:** the container uses its untouched volume, so it has the data
+  from before the move. Anything uploaded while on RDS isn't in it; rerun those scans.
+- **Fresh install** (no old volume): it starts empty, and needs a `/risk-runner/POSTGRES_PASSWORD`
+  parameter (`put POSTGRES_PASSWORD "$(openssl rand -hex 24)"`).
+- Change scanned repositories that use `ingest-url` back to `server-url`.
+- The RDS database and the `risk-runner-ingest` stack keep running and cost money. Delete them
+  as in part G if you won't come back to them.
+- To bring the change back later, revert the revert commit (`git revert REVERT_COMMIT_SHA`).
+  Merging the old branch again does nothing, because Git treats its commits as already merged.
+  When rerun, the `migrate` job skips the copy because RDS already has data, so anything uploaded
+  to the old database after the first copy stays there.
+
+### Clean up once you're sure
+After a week or two on RDS, on the instance:
+
+```bash
+docker volume rm risk-runner_pgdata && rm ~/risk_runner-*.dump
+```
+
+```bash
+aws ssm delete-parameter --region REGION --name /risk-runner/POSTGRES_PASSWORD
+```
+
+Optionally move the instance to a smaller type (part G).
