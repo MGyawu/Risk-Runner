@@ -48,7 +48,8 @@ Globals:
   Function:
     Runtime: python3.12
     Architectures: [x86_64]
-    CodeUri: .build/ingest
+    # CodeUri is set on each function, not here: `aws cloudformation package` ignores Globals and
+    # would zip this whole directory instead.
     Environment:
       Variables:
         RISK_RUNNER_REPORTS_BUCKET: !Sub "${AWS::StackName}-reports-${AWS::AccountId}-${AWS::Region}"
@@ -183,6 +184,7 @@ Resources:
     Type: AWS::Serverless::Function
     Properties:
       FunctionName: !Sub "${AWS::StackName}-api"
+      CodeUri: .build/ingest
       Handler: risk_runner.lambda_handlers.api_handler
       MemorySize: 256
       Timeout: 10
@@ -217,6 +219,7 @@ Resources:
     Type: AWS::Serverless::Function
     Properties:
       FunctionName: !Sub "${AWS::StackName}-processor"
+      CodeUri: .build/ingest
       Handler: risk_runner.lambda_handlers.process_handler
       MemorySize: 1024
       Timeout: 300
