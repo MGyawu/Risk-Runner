@@ -67,7 +67,7 @@ done
 others="$(aws iam list-role-policies --role-name "$ROLE_NAME" --query 'PolicyNames' --output text | tr '\t' '\n' |
   grep -vxE 'RiskRunnerDeploySsm|RiskRunnerDeployDatabase|RiskRunnerDeployIngest' || true)"
 if [ -n "$others" ]; then
-  echo "The role also has these inline policies (probably the one pasted by hand in step 8; now redundant):"
+  echo "The role also has these inline policies (probably pasted by hand in an earlier setup; delete them, the three above replace them):"
   echo "$others" | sed 's/^/  /'
 fi
 echo "Done. Role ARN: $(aws iam get-role --role-name "$ROLE_NAME" --query Role.Arn --output text)"

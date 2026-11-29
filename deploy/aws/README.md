@@ -44,7 +44,7 @@ Replace these everywhere they appear, in commands and in the JSON policy files:
 | `REGION` | `us-east-2` | Region selector, top right of the AWS console |
 | `ACCOUNT_ID` | 12 digits | Account menu, top right of the AWS console |
 | `GITHUB_OWNER` | your GitHub user or org | Your repository URL |
-| `OWNER_ID`, `REPO_ID` | numeric GitHub IDs | See step 8 |
+| `OWNER_ID`, `REPO_ID` | numeric GitHub IDs | Private repos only, see step 8 |
 | `INSTANCE_ID` | `i-0abc…` | EC2 → Instances (after step 3) |
 | `YOUR_DOMAIN` | `riskrunner.example.com` | Chosen in step 4 |
 
@@ -92,7 +92,7 @@ for them as you go. [F. Troubleshooting](#f-troubleshooting) has the fix for eac
   wizard has nothing to select.
 - **GitHub's OIDC subject format can include numeric IDs.** A trust policy matching only
   `repo:owner/repo:ref:refs/heads/main` can be rejected when GitHub sends
-  `repo:owner@OWNER_ID/repo@REPO_ID:…`. The template accepts both. When in doubt, CloudTrail
+  `repo:owner@OWNER_ID/repo@REPO_ID:…`. The permissions script (step 8) allows both. When in doubt, CloudTrail
   shows the exact subject GitHub sent.
 
 **Hostname and HTTPS**
@@ -267,43 +267,50 @@ IAM → Identity providers → Add provider → **OpenID Connect**:
 If the console shows a *Get thumbprint* button, click it. If the provider is already listed,
 don't add a second one.
 
-### 8. Create the deploy role
-IAM → Roles → Create role → trusted entity type **Web identity** → provider
-`token.actions.githubusercontent.com` (only listed after step 7), audience `sts.amazonaws.com`.
-Some console versions also ask for a GitHub organization, repository and branch. Fill them in
-if shown; the policy you paste below replaces whatever the wizard generates. Add no
-permissions and create the role as `RiskRunnerGitHubDeploy`. Then:
+### 8. Create the deploy role and give it permissions
+Both parts are required. If `RiskRunnerGitHubDeploy` already exists from an earlier setup,
+skip part 1, but **always do part 2**: the deploy fails with *"not authorized"* until it has run.
 
-- **Trust relationships → Edit trust policy:** paste
-  [github-oidc-trust-policy.json](github-oidc-trust-policy.json) with `ACCOUNT_ID`,
-  `GITHUB_OWNER`, `OWNER_ID` and `REPO_ID` filled in. Get the two IDs with:
-  ```bash
-  curl -s https://api.github.com/repos/GITHUB_OWNER/Risk-Runner | jq '{REPO_ID: .id, OWNER_ID: .owner.id}'
-  ```
-  The policy lists two subject formats because GitHub may send either
-  `repo:owner/repo:ref:…` or `repo:owner@OWNER_ID/repo@REPO_ID:ref:…`. Both are exact
-  matches, so only workflows on `main` of your Risk-Runner repo can assume the role. Don't
-  loosen it with wildcards such as `GITHUB_OWNER*`, which would also match other accounts.
-- **Permissions:** in CloudShell, get the scripts (CloudShell is its own machine, separate from
-  the instance; nothing cloned here is deployed):
-  ```bash
-  git clone https://github.com/GITHUB_OWNER/Risk-Runner.git ~/Risk-Runner
-  ```
-  If `~/Risk-Runner` already exists in CloudShell, run `cd ~/Risk-Runner && git pull` instead. Then:
-  ```bash
-  cd ~/Risk-Runner && AWS_REGION=REGION INSTANCE_ID=INSTANCE_ID GITHUB_OWNER=GITHUB_OWNER ./deploy/aws/bootstrap-permissions.sh
-  ```
-  It fills in the IDs itself, rewrites the trust policy (only `main` of your repo) and attaches
-  three inline policies: SSM commands to this one instance
-  ([deploy-role-policy.json](deploy-role-policy.json)), the database stack
-  ([database/deploy-role-policy.json](database/deploy-role-policy.json)) and the serverless stack
-  ([serverless/deploy-role-policy.json](serverless/deploy-role-policy.json)). Rerun it whenever
-  those files change. To check what was saved:
-  `aws iam get-role-policy --role-name RiskRunnerGitHubDeploy --policy-name RiskRunnerDeploySsm --query PolicyDocument`.
-  The workflow can't do this itself: it signs in as this role, and a role can't give itself
-  permissions.
+**1. Create the role (once).** IAM → Roles → Create role → trusted entity type **Web identity**
+→ provider `token.actions.githubusercontent.com` (listed after step 7), audience
+`sts.amazonaws.com`. If the console asks for a GitHub organization, repository and branch, enter
+`GITHUB_OWNER`, `Risk-Runner` and `main`. Add no permissions. Name it `RiskRunnerGitHubDeploy`
+and create it.
 
-Copy the role ARN from the top of the role's page.
+**2. Give it permissions, in CloudShell.** Repeat this whenever the instance is replaced or the
+policy files change. The workflow can't do it itself: it signs in as this role, and a role
+can't give itself permissions.
+
+```bash
+git clone https://github.com/GITHUB_OWNER/Risk-Runner.git ~/Risk-Runner
+```
+
+(If `~/Risk-Runner` already exists in CloudShell, run `cd ~/Risk-Runner && git pull` instead.)
+
+```bash
+cd ~/Risk-Runner && AWS_REGION=REGION INSTANCE_ID=INSTANCE_ID GITHUB_OWNER=GITHUB_OWNER ./deploy/aws/bootstrap-permissions.sh
+```
+
+The script sets the role's trust policy (only workflows on `main` of your repo can use it) and
+creates these three inline policies. Don't create them by hand:
+
+| Inline policy | From | Lets the workflow |
+|---|---|---|
+| `RiskRunnerDeploySsm` | [deploy-role-policy.json](deploy-role-policy.json) | Send deploy commands to this one instance |
+| `RiskRunnerDeployDatabase` | [database/deploy-role-policy.json](database/deploy-role-policy.json) | Create and update the RDS database |
+| `RiskRunnerDeployIngest` | [serverless/deploy-role-policy.json](serverless/deploy-role-policy.json) | Deploy the serverless ingest stack |
+
+It ends with `Done. Role ARN: arn:aws:iam::…:role/RiskRunnerGitHubDeploy`. Copy that ARN for
+step 9.
+
+- **It lists other inline policies** (for example `RiskRunnerDeploy`, pasted by hand in an
+  earlier setup)? Delete them; they're replaced by the three above:
+  `aws iam delete-role-policy --role-name RiskRunnerGitHubDeploy --policy-name RiskRunnerDeploy`.
+- **Private repo:** the script can't look up the repo's numeric IDs. Run
+  `curl -s https://api.github.com/repos/GITHUB_OWNER/Risk-Runner -H "Authorization: Bearer $(gh auth token)" | jq '{OWNER_ID: .owner.id, REPO_ID: .id}'`
+  on your machine and add `OWNER_ID=… REPO_ID=…` to the command.
+- **Check:** `aws iam list-role-policies --role-name RiskRunnerGitHubDeploy` lists exactly the
+  three policies above.
 
 ### 9. Configure the GitHub repo
 These are **variables**, not secrets, because none of them is sensitive. Go to Settings → Secrets
@@ -538,6 +545,7 @@ inside the GitHub runner and scans `localhost`.
 | `deploy.sh`: *"Missing parameter /risk-runner/DOMAIN"* (or another name) | The parameters are in a different region, or that one wasn't saved. On the instance: `aws ssm get-parameters-by-path --region REGION --path /risk-runner --query 'Parameters[].Name'`. An empty list means a region mismatch: recreate the parameters in the right region and delete the others. |
 | `deploy.sh`: AccessDenied reading parameters | The instance role's inline policy has the wrong region or account ID, or a placeholder left in it. |
 | `deploy.sh`: *"Missing parameter /risk-runner/RISK_RUNNER_DATABASE_URL"* | The database hasn't been created in this region yet. Run the workflow; its `database` job creates it (step 10). |
+| Workflow: *"assumed-role/RiskRunnerGitHubDeploy/GitHubActions is not authorized to perform: ec2:DescribeInstances"* (or another `rds:`, `cloudformation:`, `lambda:` action) | The permissions script hasn't run for this setup, or ran for another region or instance. `aws iam list-role-policies --role-name RiskRunnerGitHubDeploy` should list `RiskRunnerDeploySsm`, `RiskRunnerDeployDatabase` and `RiskRunnerDeployIngest`. Run step 8's **Permissions** bullet, then re-run the failed jobs. |
 | `database` job: *"risk-runner already exists"* | A database with that name was created outside the stack (for example in the console). Delete or rename it, or import it into the stack, then rerun. |
 | `database` job: AccessDenied | The deploy role is missing the database policy. Rerun `bootstrap-permissions.sh`. |
 | App unhealthy; its log (`docker compose -f docker-compose.aws.yml logs risk-runner --tail 80`) shows *"connection timed out"* to the RDS host | The database allows the instance's **first** security group. If you changed the instance's security groups, rerun the workflow so the stack picks up the new one. |
@@ -739,7 +747,7 @@ git clone https://github.com/GITHUB_OWNER/Risk-Runner.git ~/Risk-Runner
 cd ~/Risk-Runner && AWS_REGION=REGION INSTANCE_ID=INSTANCE_ID GITHUB_OWNER=GITHUB_OWNER ./deploy/aws/bootstrap-permissions.sh
 ```
 
-It ends with `Done. Role ARN: …`. It may list the inline policy you pasted in step 8; that one is
+It ends with `Done. Role ARN: …`. It may list an inline policy from your earlier setup (for example `RiskRunnerDeploy`); that one is
 now covered by `RiskRunnerDeploySsm` and can be deleted.
 
 To try a branch before merging it, clone that branch (`git clone -b BRANCH …`) and add
