@@ -16,7 +16,6 @@ import json
 import logging
 import os
 import re
-import secrets
 import uuid
 from datetime import UTC, datetime
 
@@ -24,6 +23,7 @@ import boto3
 from botocore.config import Config
 from botocore.exceptions import ClientError
 
+from .auth import AuthError, Uploader, authenticate_uploader
 from .config import settings
 from .parsers import FORMATS
 
@@ -90,17 +90,14 @@ def _response(status: int, body: dict) -> dict:
     return {"statusCode": status, "headers": {"content-type": "application/json"}, "body": json.dumps(body)}
 
 
-def _authorized(event: dict) -> bool:
-    if not settings.ingest_token:
-        return False  # a public endpoint never runs without a token
+def _uploader(event: dict) -> Uploader:
     headers = {k.lower(): v for k, v in (event.get("headers") or {}).items()}
-    token = (headers.get("authorization") or "").removeprefix("Bearer ").strip()
-    return secrets.compare_digest(token, settings.ingest_token)
+    return authenticate_uploader(headers.get("authorization"))
 
 
 def _validate_upload(body: dict) -> tuple[dict | None, str | None]:
     repository = body.get("repository")
-    if not isinstance(repository, str) or not REPO_RE.match(repository):
+    if not isinstance(repository, str) or not REPO_RE.fullmatch(repository):
         return None, "repository must look like owner/repo"
     meta: dict = {"repository": repository}
     for field in OPTIONAL_FIELDS:
@@ -117,19 +114,23 @@ def _validate_upload(body: dict) -> tuple[dict | None, str | None]:
     return meta, None
 
 
-def _create_upload(event: dict) -> dict:
+def _create_upload(event: dict, uploader: Uploader) -> dict:
     raw = event.get("body") or "{}"
     if event.get("isBase64Encoded"):
-        raw = base64.b64decode(raw).decode()
+        raw = base64.b64decode(raw)
     try:
         body = json.loads(raw)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
         return _response(400, {"detail": "Body must be JSON"})
     if not isinstance(body, dict):
         return _response(400, {"detail": "Body must be a JSON object"})
     meta, error = _validate_upload(body)
     if error:
         return _response(422, {"detail": error})
+    try:
+        meta = uploader.trusted_metadata(meta)
+    except PermissionError as e:
+        return _response(403, {"detail": str(e)})
 
     upload_id = uuid.uuid4().hex
     meta["created_at"] = datetime.now(UTC).isoformat()
@@ -147,26 +148,27 @@ def _create_upload(event: dict) -> dict:
     )
 
 
-def _get_upload(upload_id: str | None) -> dict:
-    if not upload_id or not UPLOAD_ID_RE.match(upload_id):
+def _get_upload(upload_id: str | None, uploader: Uploader) -> dict:
+    if not upload_id or not UPLOAD_ID_RE.fullmatch(upload_id):
         return _response(404, {"detail": "Upload not found"})
-    result = _get_json(_result_key(upload_id))
-    if result is not None:
-        return _response(200, result)
-    if _get_json(_meta_key(upload_id)) is not None:
-        return _response(200, {"status": "pending"})
-    return _response(404, {"detail": "Upload not found"})
+    meta = _get_json(_meta_key(upload_id))
+    if meta is None or (uploader.repository and uploader.repository != meta["repository"]):
+        return _response(404, {"detail": "Upload not found"})
+    return _response(200, _get_json(_result_key(upload_id)) or {"status": "pending"})
 
 
 def api_handler(event: dict, context=None) -> dict:
     """HTTP API (payload v2): ``POST /uploads`` and ``GET /uploads/{id}``."""
-    if not _authorized(event):
+    try:
+        uploader = _uploader(event)
+    except AuthError as e:
+        log.warning("Upload refused: %s", e)
         return _response(401, {"detail": "Invalid or missing bearer token"})
     route = event.get("routeKey", "")
     if route == "POST /uploads":
-        return _create_upload(event)
+        return _create_upload(event, uploader)
     if route == "GET /uploads/{id}":
-        return _get_upload((event.get("pathParameters") or {}).get("id"))
+        return _get_upload((event.get("pathParameters") or {}).get("id"), uploader)
     return _response(404, {"detail": "Not found"})
 
 
@@ -183,7 +185,7 @@ def process_upload(upload_id: str) -> dict:
     """Ingest one uploaded report. Returns the result written to ``results/<id>.json``."""
     global _db_ready
     from . import db, schemas
-    from .ingest import ingest_report
+    from .ingest import BAD_REPORT_ERRORS, ingest_report, load_report
     from .models import Repository
     from .parsers import UnsupportedFormat
 
@@ -199,11 +201,9 @@ def process_upload(upload_id: str) -> dict:
         if obj["ContentLength"] > MAX_REPORT_BYTES:
             raise ReportRejected("report exceeds 50 MB")
         try:
-            document = json.loads(obj["Body"].read())
-        except (json.JSONDecodeError, UnicodeDecodeError) as e:
-            raise ReportRejected(f"report is not valid JSON: {e}") from e
-        if not isinstance(document, dict):
-            raise ReportRejected("report must be a JSON object")
+            document = load_report(obj["Body"].read())
+        except UnsupportedFormat as e:
+            raise ReportRejected(str(e)) from e
 
         if not _db_ready:
             db.init_db()
@@ -222,8 +222,11 @@ def process_upload(upload_id: str) -> dict:
                     workflow_run_url=meta.get("workflow_run_url"),
                     default_branch=meta.get("default_branch"),
                 )
-            except (UnsupportedFormat, KeyError, TypeError, ValueError, AttributeError) as e:
-                raise ReportRejected(str(e) or type(e).__name__) from e
+            except UnsupportedFormat as e:
+                raise ReportRejected(str(e)) from e
+            except BAD_REPORT_ERRORS as e:
+                log.warning("Upload %s could not be read", upload_id, exc_info=True)
+                raise ReportRejected(f"report could not be read: {type(e).__name__}") from e
             repo = session.get(Repository, scan.repository_id)
             result = {
                 "status": "done",

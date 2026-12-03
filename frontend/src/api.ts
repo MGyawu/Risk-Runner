@@ -90,9 +90,16 @@ export interface Overview {
 
 const TOKEN_KEY = 'risk-runner-token'
 
+// Kept only until the tab closes. Older versions stored it permanently; remove that copy.
+try {
+  localStorage.removeItem(TOKEN_KEY)
+} catch {
+  /* storage unavailable */
+}
+
 export function getToken(): string {
   try {
-    return localStorage.getItem(TOKEN_KEY) ?? ''
+    return sessionStorage.getItem(TOKEN_KEY) ?? ''
   } catch {
     return ''
   }
@@ -100,7 +107,7 @@ export function getToken(): string {
 
 export function setToken(token: string) {
   try {
-    localStorage.setItem(TOKEN_KEY, token)
+    sessionStorage.setItem(TOKEN_KEY, token)
   } catch {
     /* storage unavailable */
   }

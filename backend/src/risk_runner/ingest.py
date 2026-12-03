@@ -1,11 +1,30 @@
 """Ingest a scanner report: parse, dedupe, track lifecycle, score."""
 
+import json
+
 from sqlalchemy import select, text
+from sqlalchemy.exc import DataError
 from sqlalchemy.orm import Session
 
 from .models import Finding, FindingStatus, Repository, Scan, utcnow
-from .parsers import parse_report
+from .parsers import UnsupportedFormat, parse_report
+from .schemas import safe_run_url
 from .scoring import rescore_repo
+
+# What a malformed report can raise while it's read. Anything else (e.g. a lost database connection)
+# is a server problem and must not be blamed on the report.
+BAD_REPORT_ERRORS = (KeyError, TypeError, ValueError, AttributeError, IndexError, RecursionError, DataError)
+
+
+def load_report(raw: bytes) -> dict:
+    """Raises UnsupportedFormat when the file isn't a JSON object."""
+    try:
+        document = json.loads(raw)
+    except (ValueError, RecursionError) as e:  # ValueError covers bad JSON and bad UTF-8
+        raise UnsupportedFormat(f"report is not valid JSON: {e}") from e
+    if not isinstance(document, dict):
+        raise UnsupportedFormat("report must be a JSON object")
+    return document
 
 
 def lock_repository(session: Session, full_name: str) -> None:
@@ -51,8 +70,11 @@ def ingest_report(
     tool_name = tool or (parsed[0].tool if parsed else fmt)
 
     lock_repository(session, repository)  # waits here while another upload is writing this repository
+    created = session.scalar(select(Repository.id).where(Repository.full_name == repository)) is None
     repo = get_or_create_repo(session, repository)
-    if default_branch:  # reported by the uploader (GitHub knows the real default branch)
+    if created and default_branch:
+        # Only for a new repository. Later uploads can't change it, or a scan of any branch could
+        # call itself the default and close findings. It's edited on the repository page.
         repo.default_branch = default_branch
     now = utcnow()
     # Posture reflects the default branch. Other branches (PRs, feature work) are recorded as scans
@@ -105,7 +127,7 @@ def ingest_report(
         format=fmt,
         branch=branch,
         commit_sha=commit_sha,
-        workflow_run_url=workflow_run_url,
+        workflow_run_url=safe_run_url(workflow_run_url),
         finding_count=len(seen),
         new_count=new_count,
         fixed_count=fixed_count,

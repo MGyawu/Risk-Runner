@@ -20,8 +20,15 @@ inputs:
     required: false
     default: "120"
   token:
-    description: Ingest token (RISK_RUNNER_INGEST_TOKEN on the server). Store it as a repository or org secret.
-    required: true
+    description: >-
+      Leave empty to sign in with GitHub OIDC (recommended; the job needs `permissions: id-token: write`).
+      Otherwise the server's operator ingest token, which can upload for any repository.
+    required: false
+    default: ""
+  audience:
+    description: OIDC audience. Must match RISK_RUNNER_GITHUB_OIDC_AUDIENCE on the server.
+    required: false
+    default: risk-runner
   report:
     description: Path to the scanner report file.
     required: true
@@ -59,6 +66,7 @@ runs:
         RR_INGEST_URL: ${{ inputs.ingest-url }}
         RR_WAIT: ${{ inputs.wait-seconds }}
         RR_TOKEN: ${{ inputs.token }}
+        RR_AUDIENCE: ${{ inputs.audience }}
         RR_REPORT: ${{ inputs.report }}
         RR_SCAN_TYPE: ${{ inputs.scan-type }}
         RR_FORMAT: ${{ inputs.format }}
@@ -75,7 +83,26 @@ runs:
         [ -f "$RR_REPORT" ] || fail "report not found at $RR_REPORT"
 
         jget() { python3 -c 'import json, sys; print(json.load(sys.stdin).get(sys.argv[1]) or "")' "$1"; }
-        auth=(-H "Authorization: Bearer $RR_TOKEN")
+
+        # Fills `auth`. GitHub's tokens last a few minutes, so this is called again while waiting.
+        sign_in() {
+          local token="$RR_TOKEN" answer
+          if [ -z "$token" ]; then
+            if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+              problem="no token, and the job can't use OIDC: add 'permissions: id-token: write' to it (not available to pull requests from forks)"
+              return 1
+            fi
+            answer=$(curl --silent --show-error --fail-with-body --retry 3 --get \
+              -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              --data-urlencode "audience=$RR_AUDIENCE" "$ACTIONS_ID_TOKEN_REQUEST_URL") &&
+              token=$(printf '%s' "$answer" | jget value) && [ -n "$token" ] ||
+              { problem="GitHub did not issue an OIDC token"; return 1; }
+            echo "::add-mask::$token"
+          fi
+          auth=(-H "Authorization: Bearer $token")
+          signed_in_at=$SECONDS
+        }
+        sign_in || fail "$problem"
 
         if [ -n "$RR_INGEST_URL" ]; then
           # Serverless: register the upload, send the report straight to S3, then wait for Lambda.
@@ -107,6 +134,7 @@ runs:
           deadline=$((SECONDS + RR_WAIT))
           while [ "$status" = pending ] && [ "$SECONDS" -lt "$deadline" ]; do
             sleep 3
+            [ $((SECONDS - signed_in_at)) -lt 120 ] || sign_in || continue
             body=$(curl --silent --show-error --fail-with-body "${auth[@]}" "$base/uploads/$upload_id") || continue
             status=$(printf '%s' "$body" | jget status)
           done

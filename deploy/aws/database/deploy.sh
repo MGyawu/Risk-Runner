@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Creates or updates the Risk Runner RDS database (template.yaml next to this script) and stores
-# its connection URL in Parameter Store as /risk-runner/RISK_RUNNER_DATABASE_URL.
+# two connection URLs in Parameter Store: RDS_MASTER_URL (administrator, deploy scripts only) and
+# RISK_RUNNER_DATABASE_URL (the app's limited user, created afterwards by setup-app-user.sh).
 # Runs in .github/workflows/deploy-aws.yml on every deploy (a no-op when nothing changed), or in
 # AWS CloudShell. Creating the database takes about 10 minutes.
 #
@@ -42,6 +43,13 @@ if [ -z "$PASSWORD" ]; then
   put_param RDS_MASTER_PASSWORD "$PASSWORD"
 fi
 mask "$PASSWORD"
+APP_PASSWORD="$(get_param RDS_APP_PASSWORD)"
+if [ -z "$APP_PASSWORD" ]; then
+  echo "Generating the app's database password ($PREFIX/RDS_APP_PASSWORD)"
+  APP_PASSWORD="$(openssl rand -hex 24)"
+  put_param RDS_APP_PASSWORD "$APP_PASSWORD"
+fi
+mask "$APP_PASSWORD"
 
 echo "Deploying stack $STACK (the first run creates the database and takes about 10 minutes)"
 aws cloudformation deploy --template-file template.yaml --stack-name "$STACK" --no-fail-on-empty-changeset \
@@ -49,10 +57,14 @@ aws cloudformation deploy --template-file template.yaml --stack-name "$STACK" --
 
 ENDPOINT="$(aws cloudformation describe-stacks --stack-name "$STACK" \
   --query "Stacks[0].Outputs[?OutputKey=='Endpoint'].OutputValue" --output text)"
-URL="postgresql+psycopg://risk:$PASSWORD@$ENDPOINT:5432/risk_runner?sslmode=require"
-mask "$URL"
-if [ "$(get_param RISK_RUNNER_DATABASE_URL)" != "$URL" ]; then
-  echo "Storing $PREFIX/RISK_RUNNER_DATABASE_URL"
-  put_param RISK_RUNNER_DATABASE_URL "$URL"
-fi
+store_url() {
+  mask "$2"
+  if [ "$(get_param "$1")" != "$2" ]; then
+    echo "Storing $PREFIX/$1"
+    put_param "$1" "$2"
+  fi
+}
+# verify-full: encrypt, and check the server really is this database.
+store_url RDS_MASTER_URL "postgresql://risk:$PASSWORD@$ENDPOINT:5432/risk_runner?sslmode=verify-full"
+store_url RISK_RUNNER_DATABASE_URL "postgresql+psycopg://risk_app:$APP_PASSWORD@$ENDPOINT:5432/risk_runner?sslmode=verify-full"
 echo "Database ready at $ENDPOINT"

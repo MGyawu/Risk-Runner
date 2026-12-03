@@ -17,13 +17,15 @@ GitHub Actions ──(SARIF / Trivy / Grype / ZAP)──▶ /api/v1/ingest
 ## Quick start
 
 ```bash
-cd backend && uv sync && uv run risk-runner        # API on :8000
+cd backend && uv sync && RISK_RUNNER_DEV=true uv run risk-runner   # API on :8000
 cd frontend && npm install && npm run dev           # dashboard on :5173 (proxies /api)
 ```
 
+`RISK_RUNNER_DEV=true` turns off the required tokens, so use it only on your own machine.
+
 Or build the frontend once (`npm run build`) and the backend serves it at `http://localhost:8000`.
 
-Docker (with Postgres): `cp .env.example .env`, edit it, then `docker compose up --build`.
+Docker (with Postgres): `cp .env.example .env`, set the two tokens in it, then `docker compose up --build`.
 
 Server deployment with HTTPS (e.g. AWS EC2): set `DOMAIN` and `RISK_RUNNER_DATABASE_URL` (a managed Postgres such as Amazon RDS) in `.env`, then `docker compose -f docker-compose.aws.yml up -d --build`. Caddy obtains a Let's Encrypt certificate automatically. For automated deploys to AWS on every push to `main` (GitHub OIDC, SSM, Parameter Store, RDS), and optional serverless ingestion (S3 + SQS + Lambda), follow [deploy/aws/README.md](deploy/aws/README.md). A field-test workflow that scans OWASP Juice Shop is in [examples/juice-shop-security-scan.yml](examples/juice-shop-security-scan.yml).
 
@@ -40,10 +42,15 @@ curl -H "Authorization: Bearer $RISK_RUNNER_INGEST_TOKEN" \
 Add the upload step after any scanner. See [examples/security-scan.yml](examples/security-scan.yml) for CodeQL + Trivy + ZAP, or [examples/juice-shop-security-scan.yml](examples/juice-shop-security-scan.yml) for a ready-made field test.
 
 ```yaml
-- uses: MGyawu/Risk-Runner/action@main
+permissions:
+  contents: read
+  id-token: write             # signs in with GitHub OIDC, so no upload token is stored
+```
+
+```yaml
+- uses: MGyawu/Risk-Runner/action@RISK_RUNNER_COMMIT_SHA   # a full commit hash you trust
   with:
     server-url: ${{ secrets.RISK_RUNNER_URL }}
-    token: ${{ secrets.RISK_RUNNER_TOKEN }}
     report: trivy.json          # format and scan type are auto-detected
 ```
 
@@ -51,12 +58,14 @@ With [serverless ingestion](deploy/aws/README.md#h-serverless-ingestion-lambda),
 
 Things to get right in each scanned repository (details in [deploy/aws/README.md § C](deploy/aws/README.md#c-connecting-repositories-to-scan)):
 
-- `RISK_RUNNER_URL` and `RISK_RUNNER_TOKEN` are repository **secrets**, not variables. The token is the server's **ingest** token, not the API token.
+- The repository or its owner is listed in the server's `RISK_RUNNER_GITHUB_REPOSITORIES`.
+- `RISK_RUNNER_URL` is a repository **secret**, not a variable.
+- Don't store the ingest token in scanned repositories: it can upload for any repository.
 - The scanner must write a report file (SARIF, Trivy/Grype JSON or ZAP JSON). Console output isn't uploaded.
 - If the scanner fails the job on findings (`semgrep --error`, Trivy `exit-code: 1`), give the upload step `if: always()` or generate the report in a separate, non-failing step first.
 - Run uploads on a normal runner. The action needs bash, curl and python3, which minimal scanner containers may not include.
 - A rejected upload only shows a warning by default. Check the step log, or set `fail-on-error: "true"`.
-- Only default-branch scans change findings.
+- Only default-branch scans change findings. The default branch is recorded on the first upload; change it on the repository page.
 
 | Format | Typical tools | Default type |
 |---|---|---|
@@ -98,8 +107,13 @@ All settings are environment variables prefixed `RISK_RUNNER_` (see [.env.exampl
 
 | Variable | Purpose |
 |---|---|
-| `INGEST_TOKEN` | Bearer token required by `/api/v1/ingest`. **Set this in any shared deployment.** |
-| `API_TOKEN` | Optional bearer token for the dashboard/read API (enter it via **Token** in the UI). |
+| `GITHUB_REPOSITORIES` | Who may upload with GitHub OIDC: owners and `owner/repo` names, comma-separated. |
+| `GITHUB_OIDC_AUDIENCE` | Must match the action's `audience` input (default `risk-runner`). |
+| `INGEST_TOKEN` | Operator token for uploads by hand; works for any repository. Needed if `GITHUB_REPOSITORIES` is empty, and for the AWS deployment. |
+| `API_TOKEN` | **Required.** Dashboard/read API token (enter it via **Token** in the UI). |
+| `DEV` | `true` starts without tokens and serves `/docs`. Your own machine only. |
+| `HOST` | Address to listen on (default `127.0.0.1`). |
+| `DB_CA_FILE` | CA file for database URLs with `sslmode=verify-full`. The Docker image includes Amazon RDS's. |
 | `DATABASE_URL` | SQLAlchemy URL. Defaults to SQLite; use `postgresql+psycopg://…` in production. |
 | `PENDING_ENRICHMENT_MINUTES` | How often the server enriches CVEs that arrived through serverless ingestion (default 10). |
 | `REPORTS_BUCKET`, `DB_POOL` | Set by the serverless stack for its Lambda functions. |

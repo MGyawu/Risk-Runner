@@ -3,6 +3,7 @@ import os
 os.environ["RISK_RUNNER_DATABASE_URL"] = "sqlite://"  # overridden per test below
 os.environ["RISK_RUNNER_ENRICHMENT_ENABLED"] = "false"
 os.environ["RISK_RUNNER_INGEST_TOKEN"] = "test-token"
+os.environ["RISK_RUNNER_DEV"] = "true"
 
 import json
 from pathlib import Path

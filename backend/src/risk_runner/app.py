@@ -1,5 +1,4 @@
 import asyncio
-import json
 import logging
 from collections import Counter
 from contextlib import asynccontextmanager
@@ -7,7 +6,7 @@ from datetime import UTC, timedelta
 from pathlib import Path
 from typing import Annotated, Literal
 
-from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
@@ -16,10 +15,10 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from . import ai, intel, schemas
-from .auth import require_api_token, require_ingest_token
+from .auth import Uploader, UploadAuthMiddleware, require_api_token, require_uploader
 from .config import settings
 from .db import SessionLocal, get_session, init_db
-from .ingest import ingest_report
+from .ingest import BAD_REPORT_ERRORS, ingest_report, load_report
 from .models import CveIntel, Finding, FindingStatus, Repository, Scan, utcnow
 from .parsers import FORMATS, UnsupportedFormat
 from .scoring import ACTIVE, rescore_all, rescore_repo, sla_days
@@ -89,6 +88,7 @@ async def _pending_enrichment() -> None:
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    settings.check_credentials()
     init_db()
     tasks = []
     if settings.enrichment_enabled:
@@ -98,8 +98,35 @@ async def lifespan(_: FastAPI):
         task.cancel()
 
 
-app = FastAPI(title="Risk Runner", version="0.1.0", lifespan=lifespan)
+app = FastAPI(
+    title="Risk Runner",
+    version="0.1.0",
+    lifespan=lifespan,
+    openapi_url="/openapi.json" if settings.dev else None,  # also turns off /docs and /redoc
+)
+app.add_middleware(UploadAuthMiddleware)
 app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origins, allow_methods=["*"], allow_headers=["*"])
+
+
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": (
+        "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+        "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+    ),
+}
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    response = await call_next(request)
+    for name, value in SECURITY_HEADERS.items():
+        if settings.dev and name == "Content-Security-Policy":
+            continue  # /docs loads its assets from a CDN
+        response.headers.setdefault(name, value)
+    return response
 
 
 @app.get("/api/health")
@@ -110,10 +137,11 @@ def health() -> dict:
 # ---------------------------------------------------------------- ingestion
 
 
-@app.post("/api/v1/ingest", response_model=schemas.IngestResult, dependencies=[Depends(require_ingest_token)])
+@app.post("/api/v1/ingest", response_model=schemas.IngestResult)
 async def ingest(
     background: BackgroundTasks,
     session: DbSession,
+    uploader: Annotated[Uploader, Depends(require_uploader)],
     report: UploadFile = File(...),
     repository: str = Form(..., pattern=r"^[\w.-]+/[\w.-]+$"),
     scan_type: Literal["sast", "sca", "dast"] | None = Form(None),
@@ -130,25 +158,34 @@ async def ingest(
     if format and format not in FORMATS:
         raise HTTPException(422, f"format must be one of {FORMATS}")
     try:
-        document = json.loads(raw)
-    except json.JSONDecodeError as e:
-        raise HTTPException(422, f"Report is not valid JSON: {e}") from e
+        meta = uploader.trusted_metadata(
+            {
+                "repository": repository,
+                "branch": branch,
+                "commit_sha": commit_sha,
+                "workflow_run_url": workflow_run_url,
+            }
+        )
+    except PermissionError as e:
+        raise HTTPException(403, str(e)) from e
     try:
+        document = await run_in_threadpool(load_report, raw)
         scan, cves = await run_in_threadpool(
             ingest_report,
             session,
-            repository=repository,
             document=document,
             fmt=format,
             scan_type=scan_type,
             tool=tool,
-            branch=branch,
-            commit_sha=commit_sha,
-            workflow_run_url=workflow_run_url,
             default_branch=default_branch,
+            **meta,
         )
     except UnsupportedFormat as e:
         raise HTTPException(422, str(e)) from e
+    except BAD_REPORT_ERRORS as e:
+        session.rollback()
+        log.warning("Report for %s rejected", meta["repository"], exc_info=True)
+        raise HTTPException(422, f"Report could not be read: {type(e).__name__}") from e
 
     if cves and settings.enrichment_enabled:
         background.add_task(enrich_and_rescore, cves)
@@ -255,7 +292,7 @@ def update_repo_context(repo_id: int, body: schemas.RepoContextUpdate, session: 
 
 
 @app.get("/api/v1/repos/{repo_id}/scans", response_model=list[schemas.ScanOut], dependencies=[api])
-def repo_scans(repo_id: int, session: DbSession, limit: int = Query(50, le=500)):
+def repo_scans(repo_id: int, session: DbSession, limit: int = Query(50, ge=1, le=500)):
     _repo_or_404(session, repo_id)
     return session.scalars(select(Scan).where(Scan.repository_id == repo_id).order_by(Scan.created_at.desc()).limit(limit)).all()
 
@@ -278,8 +315,8 @@ def list_findings(
     kev: bool | None = None,
     min_score: float = 0,
     q: str | None = None,
-    limit: int = Query(200, le=1000),
-    offset: int = 0,
+    limit: int = Query(200, ge=1, le=1000),
+    offset: int = Query(0, ge=0),
 ):
     stmt = select(Finding, Repository.full_name).join(Repository).where(Finding.risk_score >= min_score)
     if repo_id is not None:

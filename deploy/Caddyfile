@@ -1,5 +1,6 @@
 {$DOMAIN} {
 	encode gzip
+	header Strict-Transport-Security "max-age=31536000"
 	request_body {
 		max_size 60MB
 	}

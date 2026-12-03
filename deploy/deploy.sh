@@ -12,6 +12,8 @@ umask 077
 aws ssm get-parameters-by-path --path "$PREFIX" --recursive --with-decryption \
   --query 'Parameters[*].[Name,Value]' --output text |
   while IFS=$'\t' read -r name value; do
+    # Only what the app and Caddy use. Database administrator passwords stay in Parameter Store.
+    case "${name##*/}" in RISK_RUNNER_* | ANTHROPIC_API_KEY | DOMAIN) ;; *) continue ;; esac
     printf '%s=%s\n' "${name##*/}" "$value"
   done > .env.new
 
