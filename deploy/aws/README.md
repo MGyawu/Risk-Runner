@@ -112,6 +112,12 @@ for them as you go. [F. Troubleshooting](#f-troubleshooting) has the fix for eac
 - **A scan that reached nothing looks like a clean scan.** The ZAP job fails if it has no report or
   never got past the login.
 
+- **Send one report per tool.** Risk Runner marks findings missing from a tool's newest report as fixed, so
+  two Trivy reports for one repository must be merged first
+  ([merge_reports.py](../../.github/scripts/merge_reports.py)). Different `tool` names don't help: a
+  finding in both reports makes the second upload fail.
+- **Keep sign-in rights away from scanners.** Only the job that sends results has `id-token: write`.
+
 **Hostname and HTTPS**
 - **Use your own IP in the hostname.** Copying an example sslip.io name into the `DOMAIN`
   parameter makes Caddy request a certificate for someone else's IP. The app deploys fine, but
@@ -535,7 +541,8 @@ jobs:
           exit-code: "1"
 ```
 
-For a job with several images, give each report a different file name. Pin scanner actions to a
+For a job with several images, merge the reports into one before uploading
+([merge_reports.py](../../.github/scripts/merge_reports.py)); separate uploads would mark each other's findings fixed. Pin scanner actions to a
 commit hash, as the example workflows do, rather than a tag or `@master`.
 
 More complete workflows: [examples/security-scan.yml](../../examples/security-scan.yml)

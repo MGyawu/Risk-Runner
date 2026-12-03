@@ -129,6 +129,22 @@ checks have run on one pull request, go to Settings → Rules → Rulesets → *
 | ZAP fails at *"Check that ZAP got past the login"* | ZAP only saw login errors, so its result can't be trusted. Check the token steps in the workflow. |
 | Semgrep is wrong | Add `# nosemgrep: rule-id` with a reason on that line, so a reviewer sees it. |
 
+**Results go to your Risk Runner server too.** The `Send results to Risk Runner` job uploads every
+severity to `https://DOMAIN`, using the `DOMAIN` repository variable the AWS deploy already uses. It signs
+in with GitHub OIDC, so there's no token to store.
+
+- **You need:** this repository or its owner in the server's `RISK_RUNNER_GITHUB_REPOSITORIES`.
+- **Pull requests** show up in the scan history only. Scans of `main` (each push, and weekly) update the findings.
+- **Optional:** set the `RISK_RUNNER_INGEST_URL` variable to use serverless ingestion. Remove `DOMAIN` to send nothing.
+- **Don't make this job a required check**, or a stopped server would block every merge.
+- A scan that didn't finish sends nothing, so it can't mark findings as fixed by mistake.
+
+| Problem | Fix |
+|---|---|
+| *"Invalid or missing bearer token"* | The server runs a version without OIDC, or the repository isn't in `RISK_RUNNER_GITHUB_REPOSITORIES`. Deploy, then rerun the job. This is expected on the first merge of this change, because the scan can finish before the deploy. |
+| The job is skipped | `DOMAIN` isn't set, or the pull request is from a fork or Dependabot (GitHub gives those no OIDC token). |
+| *"No trivy.json"* (or another file) | That scan stopped before its report was ready. Fix that job first. |
+
 A pull request can edit these workflow files, so review any change under `.github/`.
 
 ## Configuration

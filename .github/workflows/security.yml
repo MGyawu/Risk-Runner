@@ -5,11 +5,19 @@
 # A failed job only blocks merging once the three are required checks (README: Security checks).
 # No path filters or job conditions: GitHub waits forever for a required check that never starts,
 # and counts a skipped job as passed.
+#
+# The full results (every severity) go to Risk Runner at https://DOMAIN, the repository variable the
+# deploy uses. Pull request scans are recorded there; scans of main update the findings.
+# Set the RISK_RUNNER_INGEST_URL variable to send them through serverless ingestion instead.
 name: Security
 
 on:
   pull_request:
     branches: [main]
+  push:
+    branches: [main]
+  schedule:
+    - cron: "0 6 * * 1" # weekly, so newly published vulnerabilities show up
   workflow_dispatch:
 
 permissions:
@@ -17,7 +25,7 @@ permissions:
 
 concurrency:
   group: security-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   semgrep:
@@ -32,7 +40,16 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install --quiet semgrep==1.188.0
-      - run: semgrep scan --config p/default --severity ERROR --metrics off --error
+      - name: Report
+        run: semgrep scan --config p/default --metrics off --sarif --output semgrep.sarif
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: scan-semgrep
+          path: semgrep.sarif
+          if-no-files-found: error
+          retention-days: 3
+      - name: Fail on ERROR findings
+        run: semgrep scan --config p/default --severity ERROR --metrics off --error
 
   trivy:
     name: Trivy
@@ -42,20 +59,56 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: Dependencies (lock files)
+      - run: docker build --pull -t risk-runner:scan . && mkdir reports
+      # Both full reports come first, so they exist even when a check below fails.
+      - name: Report on dependencies (lock files)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: fs
+          scan-ref: .
           scanners: vuln
+          format: json
+          output: reports/fs.json
+          severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
+          ignore-unfixed: false
+          exit-code: "0"
+      - name: Report on the Docker image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: risk-runner:scan
+          scanners: vuln
+          format: json
+          output: reports/image.json
+          severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
+          ignore-unfixed: false
+          exit-code: "0"
+      - run: python3 .github/scripts/merge_reports.py Results trivy.json reports/fs.json reports/image.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: scan-trivy
+          path: trivy.json
+          if-no-files-found: error
+          retention-days: 3
+      - name: Fail on dependencies with fixes
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln
+          format: table
+          output: ""
           severity: HIGH,CRITICAL
           ignore-unfixed: true
           exit-code: "1"
-      - run: docker build --pull -t risk-runner:scan .
-      - name: Docker image
+      - name: Fail on the Docker image with fixes
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
+          scan-type: image
           image-ref: risk-runner:scan
           scanners: vuln
+          format: table
+          output: ""
           severity: HIGH,CRITICAL
           ignore-unfixed: true
           exit-code: "1"
@@ -115,12 +168,69 @@ jobs:
           zap zap-full-scan.py -t http://app:8000/ -J dashboard.json -m 2 -T 10
       - name: Check that ZAP got past the login
         run: docker logs app 2>&1 | grep -E '"GET /api/v1/findings[^"]*" 200' | head -n 1 | grep .
+      - run: python3 .github/scripts/merge_reports.py site zap.json zap/api.json zap/dashboard.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: scan-zap
+          path: zap.json
+          if-no-files-found: error
+          retention-days: 3
       - name: Fail on High alerts
         run: python3 .github/scripts/zap_gate.py zap/api.json zap/dashboard.json
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: always()
+
+  # Separate from the scans, so no scanner runs in a job that can sign in anywhere. Not a required
+  # check: merging doesn't depend on the Risk Runner server being up.
+  send-results:
+    name: Send results to Risk Runner
+    needs: [semgrep, trivy, zap]
+    # Also after a failed scan (its findings matter most). GitHub gives forks and Dependabot no OIDC token.
+    if: >-
+      !cancelled() && vars.DOMAIN != '' && github.actor != 'dependabot[bot]' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write # signs in to Risk Runner
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          name: zap-reports
-          path: zap/*.json
-          if-no-files-found: ignore
-          retention-days: 14
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: scan-*
+          path: scans
+          merge-multiple: true
+      - name: Semgrep
+        if: ${{ !cancelled() && hashFiles('scans/semgrep.sarif') != '' }}
+        uses: ./action
+        with:
+          server-url: https://${{ vars.DOMAIN }}
+          ingest-url: ${{ vars.RISK_RUNNER_INGEST_URL }}
+          report: scans/semgrep.sarif
+          scan-type: sast
+          fail-on-error: ${{ github.event_name != 'pull_request' }}
+      - name: Trivy
+        if: ${{ !cancelled() && hashFiles('scans/trivy.json') != '' }}
+        uses: ./action
+        with:
+          server-url: https://${{ vars.DOMAIN }}
+          ingest-url: ${{ vars.RISK_RUNNER_INGEST_URL }}
+          report: scans/trivy.json
+          scan-type: sca
+          fail-on-error: ${{ github.event_name != 'pull_request' }}
+      - name: ZAP
+        if: ${{ !cancelled() && hashFiles('scans/zap.json') != '' }}
+        uses: ./action
+        with:
+          server-url: https://${{ vars.DOMAIN }}
+          ingest-url: ${{ vars.RISK_RUNNER_INGEST_URL }}
+          report: scans/zap.json
+          scan-type: dast
+          fail-on-error: ${{ github.event_name != 'pull_request' }}
+      - name: Say which results are missing
+        if: ${{ !cancelled() }}
+        run: |
+          for f in semgrep.sarif trivy.json zap.json; do
+            [ -f "scans/$f" ] || echo "::warning::No $f: that scan didn't finish, so nothing was sent for it."
+          done
