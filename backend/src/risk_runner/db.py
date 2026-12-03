@@ -11,9 +11,18 @@ class Base(DeclarativeBase):
     pass
 
 
-_connect_args = {"check_same_thread": False} if settings.database_url.startswith("sqlite") else {}
+
+
+def connect_args(url: str, ca_file: str) -> dict:
+    if url.startswith("sqlite"):
+        return {"check_same_thread": False}
+    if ca_file and "sslmode=verify-" in url and "sslrootcert=" not in url:
+        return {"sslrootcert": ca_file}
+    return {}
+
+
 _pool_args = {"poolclass": NullPool} if settings.db_pool == "none" else {}
-engine = create_engine(settings.database_url, connect_args=_connect_args, pool_pre_ping=True, **_pool_args)
+engine = create_engine(settings.database_url, connect_args=connect_args(settings.database_url, settings.db_ca_file), pool_pre_ping=True, **_pool_args)
 SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
 
 

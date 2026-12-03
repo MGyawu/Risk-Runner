@@ -1,3 +1,5 @@
+import re
+
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -8,14 +10,26 @@ class Settings(BaseSettings):
     # "queue" (default connection pool) or "none" (one connection per session; used on Lambda,
     # where a pool outlives the request and holds idle connections open on RDS).
     db_pool: str = "queue"
-    host: str = "0.0.0.0"
+    # Only this machine by default. The Docker image sets 0.0.0.0 (the container's own network).
+    host: str = "127.0.0.1"
     port: int = 8000
 
-    # Bearer token required by the ingest endpoint (GitHub Actions uploads).
-    # Leave empty only for local development.
+    # Local development only: start without tokens, and serve the API docs at /docs.
+    dev: bool = False
+    # Operator token: may upload results for any repository. Don't store it in scanned repositories.
     ingest_token: str = ""
-    # Optional token required for the dashboard/read API.
+    # Token required for the dashboard/read API.
     api_token: str = ""
+
+    # GitHub Actions OIDC: who may upload without a stored token. Comma-separated owners
+    # ("acme", every repository they own) and repositories ("acme/shop").
+    github_repositories: str = ""
+    github_oidc_audience: str = "risk-runner"
+    github_oidc_issuer: str = "https://token.actions.githubusercontent.com"
+    github_server_url: str = "https://github.com"
+
+    # CA file used to check the database server's identity when the URL has sslmode=verify-ca/full.
+    db_ca_file: str = ""
 
     # Threat intel
     enrichment_enabled: bool = True
@@ -38,6 +52,28 @@ class Settings(BaseSettings):
     reports_bucket: str = ""
 
     cors_origins: list[str] = ["http://localhost:5173"]
+
+    @property
+    def allowed_github_repositories(self) -> set[str]:
+        return {e.strip().lower() for e in self.github_repositories.split(",") if e.strip()}
+
+    def check_credentials(self) -> None:
+        """Refuse to start a server that anyone could read or write."""
+        if self.dev:
+            return
+        problems = []
+        if not self.ingest_token and not self.allowed_github_repositories:
+            problems.append("set RISK_RUNNER_GITHUB_REPOSITORIES and/or RISK_RUNNER_INGEST_TOKEN")
+        if not self.api_token:
+            problems.append("set RISK_RUNNER_API_TOKEN")
+        for name, value in (("INGEST", self.ingest_token), ("API", self.api_token)):
+            if value and (len(value) < 16 or value.startswith("change-me")):
+                problems.append(f"RISK_RUNNER_{name}_TOKEN must be a random value of at least 16 characters")
+        for entry in self.allowed_github_repositories:
+            if not re.fullmatch(r"[\w.-]+(/[\w.-]+)?", entry):
+                problems.append(f"RISK_RUNNER_GITHUB_REPOSITORIES: {entry!r} is not an owner or owner/repo")
+        if problems:
+            raise RuntimeError("; ".join(problems) + ". For local development only, set RISK_RUNNER_DEV=true.")
 
 
 settings = Settings()

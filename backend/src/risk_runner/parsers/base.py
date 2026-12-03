@@ -38,12 +38,12 @@ class ParsedFinding:
 
 
 def disambiguate(findings: list[ParsedFinding]) -> None:
-    """Number repeated identical location keys (same rule, file and code) so each hit is kept."""
+    """Number repeated identical location keys (same tool, rule, file and code) so each hit is kept."""
     seen: dict[tuple, int] = {}
     for f in findings:
         if f.scan_type != "sast" or f.location_key is None:
             continue  # only SARIF-sourced SAST hits carry a location key
-        key = (f.rule_id, f.file_path, f.location_key)
+        key = (f.tool, f.rule_id, f.file_path, f.location_key)
         seen[key] = seen.get(key, 0) + 1
         if seen[key] > 1:
             f.location_key = f"{f.location_key}#{seen[key]}"

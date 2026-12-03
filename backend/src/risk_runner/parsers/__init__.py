@@ -2,7 +2,7 @@
 
 from .base import ParsedFinding
 from .dast import parse_zap
-from .sarif import parse_sarif
+from .sarif import parse_sarif, sarif_tools
 from .sca import parse_grype, parse_trivy
 
 FORMATS = ("sarif", "trivy", "grype", "zap")
@@ -30,7 +30,8 @@ def default_scan_type(fmt: str) -> str:
 
 def parse_report(doc: dict, fmt: str | None = None, scan_type: str | None = None) -> tuple[str, str, list[ParsedFinding]]:
     fmt = fmt or detect_format(doc)
-    scan_type = scan_type or default_scan_type(fmt)
+    # Only SARIF can carry any scan type. Trivy, Grype and ZAP findings always have the type of their format.
+    scan_type = scan_type if scan_type and fmt == "sarif" else default_scan_type(fmt)
     match fmt:
         case "sarif":
             findings = parse_sarif(doc, scan_type)
@@ -44,8 +45,13 @@ def parse_report(doc: dict, fmt: str | None = None, scan_type: str | None = None
             raise UnsupportedFormat(f"Unsupported format: {fmt}. Supported: {', '.join(FORMATS)}")
     # SARIF can carry SCA results (e.g. Snyk Open Source, Trivy --format sarif)
     for f in findings:
-        f.scan_type = scan_type if fmt == "sarif" else f.scan_type
+        f.scan_type = scan_type
     return fmt, scan_type, findings
 
 
-__all__ = ["FORMATS", "ParsedFinding", "UnsupportedFormat", "detect_format", "parse_report"]
+def report_tools(doc: dict, fmt: str) -> dict[str, bool]:
+    """The tools a report is from, including those that found nothing -> whether their scan finished."""
+    return sarif_tools(doc) if fmt == "sarif" else {fmt: True}
+
+
+__all__ = ["FORMATS", "ParsedFinding", "UnsupportedFormat", "detect_format", "parse_report", "report_tools"]

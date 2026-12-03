@@ -1,8 +1,16 @@
+import re
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from .config import settings
 from .models import DataSensitivity, Exposure, FindingStatus
+
+
+def safe_run_url(url: str | None) -> str | None:
+    """Only links to a GitHub workflow run are stored or shown; anything else is dropped."""
+    pattern = re.escape(settings.github_server_url) + r"/[\w.-]+/[\w.-]+/actions/runs/\d+"
+    return url if url and re.fullmatch(pattern, url, re.ASCII) else None
 
 
 class ORM(BaseModel):
@@ -105,6 +113,11 @@ class ScanOut(ORM):
     new_count: int
     fixed_count: int
     created_at: datetime
+
+    @field_validator("workflow_run_url")
+    @classmethod
+    def _safe_link(cls, url: str | None) -> str | None:
+        return safe_run_url(url)  # also covers rows stored before this check existed
 
 
 class IngestResult(BaseModel):

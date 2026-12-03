@@ -4,7 +4,7 @@
 # Needs the AWS CLI v2 and uv (CloudShell: curl -LsSf https://astral.sh/uv/install.sh | sh).
 #
 # Reads from Parameter Store (same /risk-runner/* parameters the server uses):
-#   RISK_RUNNER_DATABASE_URL, RISK_RUNNER_INGEST_TOKEN
+#   RISK_RUNNER_DATABASE_URL, RISK_RUNNER_INGEST_TOKEN, RISK_RUNNER_GITHUB_REPOSITORIES (optional)
 # Finds the VPC, subnets and security group from the RDS instance.
 #
 # Environment: AWS_REGION (required), DB_INSTANCE_ID (default risk-runner),
@@ -26,6 +26,9 @@ param() {
 }
 DATABASE_URL="$(param RISK_RUNNER_DATABASE_URL)"
 INGEST_TOKEN="$(param RISK_RUNNER_INGEST_TOKEN)"
+# get-parameters reports a missing name without failing, so a real error (AccessDenied) still stops here.
+GITHUB_REPOSITORIES="$(aws ssm get-parameters --with-decryption --names "$PREFIX/RISK_RUNNER_GITHUB_REPOSITORIES" \
+  --query 'Parameters[].Value' --output text)"
 
 echo "Looking up RDS instance $DB_ID"
 db_query() { aws rds describe-db-instances --db-instance-identifier "$DB_ID" --query "DBInstances[0].$1" --output text; }
@@ -47,15 +50,16 @@ echo "VPC $VPC_ID, subnets $SUBNETS, database SG $DB_SG, create S3 endpoint: $CR
 
 echo "Building the Lambda package"
 rm -rf "$BUILD" && mkdir -p "$BUILD/ingest"
-(cd "$BACKEND" && uv export --frozen --no-dev --no-hashes --no-emit-project --quiet) > "$BUILD/requirements.txt"
-uv pip install --quiet --target "$BUILD/ingest" --python-version 3.12 \
+(cd "$BACKEND" && uv export --frozen --no-dev --no-emit-project --quiet) > "$BUILD/requirements.txt"
+uv pip install --quiet --require-hashes --target "$BUILD/ingest" --python-version 3.12 \
   --python-platform x86_64-manylinux2014 --only-binary :all: -r "$BUILD/requirements.txt"
 cp -r "$BACKEND/src/risk_runner" "$BUILD/ingest/"
+cp ../database/rds-ca.pem "$BUILD/ingest/"
 find "$BUILD/ingest" -name __pycache__ -prune -exec rm -rf {} +
 
 ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
 ARTIFACTS="risk-runner-artifacts-$ACCOUNT_ID-$AWS_REGION"
-if ! aws s3api head-bucket --bucket "$ARTIFACTS" 2>/dev/null; then
+if ! aws s3api head-bucket --expected-bucket-owner "$ACCOUNT_ID" --bucket "$ARTIFACTS" 2>/dev/null; then
   echo "Creating artifact bucket $ARTIFACTS"
   if [ "$AWS_REGION" = us-east-1 ]; then
     aws s3api create-bucket --bucket "$ARTIFACTS" >/dev/null
@@ -74,7 +78,8 @@ aws cloudformation deploy --template-file "$BUILD/packaged.yaml" --stack-name "$
   --parameter-overrides \
     "VpcId=$VPC_ID" "SubnetIds=$SUBNETS" "RouteTableIds=$ROUTE_TABLES" \
     "CreateS3Endpoint=$CREATE_S3_ENDPOINT" "DatabaseSecurityGroupId=$DB_SG" \
-    "DatabaseUrl=$DATABASE_URL" "IngestToken=$INGEST_TOKEN"
+    "DatabaseUrl=$DATABASE_URL" "IngestToken=$INGEST_TOKEN" \
+    "GithubRepositories=$GITHUB_REPOSITORIES"
 
 URL="$(aws cloudformation describe-stacks --stack-name "$STACK" \
   --query "Stacks[0].Outputs[?OutputKey=='IngestUrl'].OutputValue" --output text)"

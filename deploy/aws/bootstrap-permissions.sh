@@ -7,6 +7,7 @@
 # It fills in the account ID, region, instance ID and GitHub IDs itself, then:
 #   - sets the deploy role's trust policy: workflows on `main` (plus BRANCH, if given) of
 #     GITHUB_OWNER/Risk-Runner may assume it;
+#   - creates the RiskRunnerIngestBoundary policy: the most any role made by the workflow may do;
 #   - attaches three inline policies: SSM deploy to the instance, the RDS stack, the Lambda stack.
 #
 # BRANCH=feat/serverless-ingest also lets that branch deploy, for trying it before merging.
@@ -52,14 +53,32 @@ aws iam update-assume-role-policy --role-name "$ROLE_NAME" --policy-document "$t
 echo "Trust policy: workflows on ${refs[*]#refs/heads/} of $GITHUB_OWNER/$REPO can deploy."
 
 fill() { sed -e "s/REGION/$AWS_REGION/g" -e "s/ACCOUNT_ID/$ACCOUNT_ID/g" -e "s/INSTANCE_ID/$INSTANCE_ID/g" "$1"; }
+check_filled() { ! grep -qE 'REGION|ACCOUNT_ID|INSTANCE_ID' <<<"$1" || { echo "A placeholder is left in $2" >&2; exit 1; }; }
+
+# The boundary must exist before the workflow may create roles that use it.
+BOUNDARY="arn:aws:iam::$ACCOUNT_ID:policy/RiskRunnerIngestBoundary"
+boundary="$(fill boundary-policy.json)"
+check_filled "$boundary" boundary-policy.json
+if current="$(aws iam get-policy --policy-arn "$BOUNDARY" --query Policy.DefaultVersionId --output text 2>/dev/null)"; then
+  live="$(aws iam get-policy-version --policy-arn "$BOUNDARY" --version-id "$current" --query PolicyVersion.Document --output json)"
+  if [ "$(jq -S . <<<"$live")" != "$(jq -S . <<<"$boundary")" ]; then
+    # IAM keeps at most five versions; drop the old ones before adding another.
+    for v in $(aws iam list-policy-versions --policy-arn "$BOUNDARY" --query 'Versions[?!IsDefaultVersion].VersionId' --output text); do
+      aws iam delete-policy-version --policy-arn "$BOUNDARY" --version-id "$v"
+    done
+    aws iam create-policy-version --policy-arn "$BOUNDARY" --policy-document "$boundary" --set-as-default >/dev/null
+  fi
+else
+  aws iam create-policy --policy-name RiskRunnerIngestBoundary --policy-document "$boundary" >/dev/null
+fi
+echo "Permissions boundary RiskRunnerIngestBoundary is up to date."
+
 for entry in RiskRunnerDeploySsm:deploy-role-policy.json \
              RiskRunnerDeployDatabase:database/deploy-role-policy.json \
              RiskRunnerDeployIngest:serverless/deploy-role-policy.json; do
   name="${entry%%:*}" file="${entry#*:}"
   policy="$(fill "$file")"
-  if grep -qE 'REGION|ACCOUNT_ID|INSTANCE_ID' <<<"$policy"; then
-    echo "A placeholder is left in $file" >&2; exit 1
-  fi
+  check_filled "$policy" "$file"
   aws iam put-role-policy --role-name "$ROLE_NAME" --policy-name "$name" --policy-document "$policy"
   echo "Inline policy $name updated from $file"
 done

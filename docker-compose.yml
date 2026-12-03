@@ -2,7 +2,7 @@ services:
   risk-runner:
     build: .
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000" # this machine only; use docker-compose.aws.yml (HTTPS) on a server
     env_file: .env
     environment:
       RISK_RUNNER_DATABASE_URL: postgresql+psycopg://risk:risk@db:5432/risk_runner

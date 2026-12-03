@@ -15,15 +15,13 @@ DUMP="${DUMP_FILE:-$HOME/risk_runner-$(date +%Y%m%d-%H%M%S).dump}"
 PG_IMAGE="${PG_IMAGE:-postgres:17}"
 cd "$APP_DIR"
 
-if [ -n "${RISK_RUNNER_DATABASE_URL:-}" ]; then
-  url="$RISK_RUNNER_DATABASE_URL"
-else
-  url="$(aws ssm get-parameter --with-decryption --name "$PREFIX/RISK_RUNNER_DATABASE_URL" \
-    --query Parameter.Value --output text)"
-fi
-PGURL="${url/+psycopg/}"  # libpq doesn't understand SQLAlchemy's driver suffix
+CA="${RDS_CA_FILE:-$APP_DIR/deploy/aws/database/rds-ca.pem}"
+PGURL="${RDS_MASTER_URL:-$(aws ssm get-parameter --with-decryption --name "$PREFIX/RDS_MASTER_URL" \
+  --query Parameter.Value --output text)}&sslrootcert=/rds-ca.pem"
+export PGURL  # passed to the containers by name, so the password isn't in a process list
 
-psql_rds() { docker run --rm -i --network host "$PG_IMAGE" psql "$PGURL" -v ON_ERROR_STOP=1 -At "$@"; }
+in_pg() { docker run --rm -i --network host -e PGURL -v "$CA:/rds-ca.pem:ro" "$PG_IMAGE" sh -c "$1" sh "${@:2}"; }
+psql_rds() { in_pg 'psql "$PGURL" -v ON_ERROR_STOP=1 -At "$@"' "$@"; }
 
 if [ "$(psql_rds -c "select to_regclass('public.findings') is not null")" = t ]; then
   echo "RDS already has Risk Runner tables; nothing to migrate."
@@ -44,11 +42,14 @@ docker exec "$old" pg_dump -U risk -d risk_runner -Fc > "$DUMP"
 ls -lh "$DUMP"
 
 echo "Restoring into RDS (one transaction: a failure leaves RDS empty, so a rerun tries again)"
-docker run --rm -i --network host "$PG_IMAGE" pg_restore --no-owner --no-privileges --single-transaction -d "$PGURL" < "$DUMP"
+in_pg 'pg_restore --no-owner --no-privileges --single-transaction -d "$PGURL"' < "$DUMP"
 
 echo "Row counts (old | RDS):"
 paste -d'|' <(docker exec "$old" psql -U risk -d risk_runner -At -c "$(count)") <(psql_rds -c "$(count)")
 if [ "$(docker exec "$old" psql -U risk -d risk_runner -At -c "$(count)")" != "$(psql_rds -c "$(count)")" ]; then
   echo "WARNING: row counts differ. A scan probably arrived during the copy; rerun that scan after the deploy."
+  echo "Keeping the dump at $DUMP. It holds security findings: delete it when you no longer need it."
+else
+  rm -f "$DUMP"  # a second copy of the findings; the old volume still has the data
 fi
-echo "Migrated. The old container and its volume are untouched; the dump is at $DUMP."
+echo "Migrated. The old container and its volume are untouched."

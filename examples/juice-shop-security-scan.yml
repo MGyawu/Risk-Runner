@@ -1,7 +1,8 @@
 # Field test: scan a fork of OWASP Juice Shop and send results to Risk Runner.
 # Put this file at .github/workflows/risk-runner.yml in your Juice Shop fork, and copy
 # Risk-Runner/action/action.yml to .github/actions/risk-runner-upload/action.yml in the fork.
-# Repository secrets needed: RISK_RUNNER_URL (https://your-domain) and RISK_RUNNER_TOKEN.
+# Repository secret needed: RISK_RUNNER_URL (https://your-domain). Your fork (or your account) must be
+# in the server's RISK_RUNNER_GITHUB_REPOSITORIES.
 #
 # Juice Shop is deliberately vulnerable. The DAST job runs it only inside the GitHub runner
 # (as a service container on localhost) so it is never exposed to the internet.
@@ -14,14 +15,15 @@ on:
 
 permissions:
   contents: read
+  id-token: write # signs in to Risk Runner with GitHub OIDC (no stored token)
 
 jobs:
   sast:
     name: SAST (Semgrep)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
       - run: pip install semgrep
@@ -29,7 +31,6 @@ jobs:
       - uses: ./.github/actions/risk-runner-upload
         with:
           server-url: ${{ secrets.RISK_RUNNER_URL }}
-          token: ${{ secrets.RISK_RUNNER_TOKEN }}
           report: semgrep.sarif
           scan-type: sast
           fail-on-error: "true"
@@ -38,9 +39,9 @@ jobs:
     name: SCA (Trivy)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # Juice Shop does not commit a lockfile, so scan the published image's installed packages.
-      - uses: aquasecurity/trivy-action@v0.36.0
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: image
           image-ref: bkimminich/juice-shop:latest
@@ -50,7 +51,6 @@ jobs:
       - uses: ./.github/actions/risk-runner-upload
         with:
           server-url: ${{ secrets.RISK_RUNNER_URL }}
-          token: ${{ secrets.RISK_RUNNER_TOKEN }}
           report: trivy.json
           fail-on-error: "true"
 
@@ -63,12 +63,12 @@ jobs:
         ports:
           - 3000:3000
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Wait for Juice Shop
         run: |
           for i in $(seq 1 60); do curl -sf http://localhost:3000 >/dev/null && exit 0; sleep 2; done
           echo "Juice Shop did not start"; exit 1
-      - uses: zaproxy/action-baseline@v0.14.0
+      - uses: zaproxy/action-baseline@7c4deb10e6261301961c86d65d54a516394f9aed # v0.14.0
         with:
           target: http://localhost:3000
           cmd_options: "-J report_json.json"
@@ -77,6 +77,5 @@ jobs:
       - uses: ./.github/actions/risk-runner-upload
         with:
           server-url: ${{ secrets.RISK_RUNNER_URL }}
-          token: ${{ secrets.RISK_RUNNER_TOKEN }}
           report: report_json.json
           fail-on-error: "true"

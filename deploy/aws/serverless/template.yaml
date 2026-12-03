@@ -37,6 +37,10 @@ Parameters:
     NoEcho: true
     MinLength: 16
     Description: Same value as RISK_RUNNER_INGEST_TOKEN on the server.
+  GithubRepositories:
+    Type: String
+    Default: ""
+    Description: Comma-separated GitHub owners and owner/repo names that may upload with GitHub OIDC.
   ReportRetentionDays:
     Type: Number
     Default: 90
@@ -50,6 +54,8 @@ Globals:
     Architectures: [x86_64]
     # CodeUri is set on each function, not here: `aws cloudformation package` ignores Globals and
     # would zip this whole directory instead.
+    # The deploy role may only create roles that carry this limit (bootstrap-permissions.sh creates it).
+    PermissionsBoundary: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/RiskRunnerIngestBoundary"
     Environment:
       Variables:
         RISK_RUNNER_REPORTS_BUCKET: !Sub "${AWS::StackName}-reports-${AWS::AccountId}-${AWS::Region}"
@@ -191,6 +197,7 @@ Resources:
       Environment:
         Variables:
           RISK_RUNNER_INGEST_TOKEN: !Ref IngestToken
+          RISK_RUNNER_GITHUB_REPOSITORIES: !Ref GithubRepositories
       Policies:
         - Version: "2012-10-17"
           Statement:
@@ -230,6 +237,7 @@ Resources:
         Variables:
           RISK_RUNNER_DATABASE_URL: !Ref DatabaseUrl
           RISK_RUNNER_DB_POOL: none
+          RISK_RUNNER_DB_CA_FILE: /var/task/rds-ca.pem
       Policies:
         - VPCAccessPolicy: {} # network interfaces for running inside the VPC
         - Version: "2012-10-17"

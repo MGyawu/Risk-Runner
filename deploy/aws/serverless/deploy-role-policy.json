@@ -21,7 +21,7 @@
     {
       "Sid": "ReadDeployConfig",
       "Effect": "Allow",
-      "Action": ["ssm:GetParameter"],
+      "Action": ["ssm:GetParameter", "ssm:GetParameters"],
       "Resource": "arn:aws:ssm:REGION:ACCOUNT_ID:parameter/risk-runner/*"
     },
     {
@@ -62,19 +62,24 @@
     {
       "Sid": "FunctionRoles",
       "Effect": "Allow",
+      "Action": ["iam:DeleteRole", "iam:GetRole", "iam:GetRolePolicy", "iam:TagRole", "iam:UntagRole"],
+      "Resource": "arn:aws:iam::ACCOUNT_ID:role/risk-runner-ingest-*"
+    },
+    {
+      "Sid": "FunctionRolesOnlyWithBoundary",
+      "Effect": "Allow",
       "Action": [
         "iam:CreateRole",
-        "iam:DeleteRole",
-        "iam:GetRole",
-        "iam:TagRole",
-        "iam:UntagRole",
+        "iam:PutRolePermissionsBoundary",
         "iam:AttachRolePolicy",
         "iam:DetachRolePolicy",
         "iam:PutRolePolicy",
-        "iam:DeleteRolePolicy",
-        "iam:GetRolePolicy"
+        "iam:DeleteRolePolicy"
       ],
-      "Resource": "arn:aws:iam::ACCOUNT_ID:role/risk-runner-ingest-*"
+      "Resource": "arn:aws:iam::ACCOUNT_ID:role/risk-runner-ingest-*",
+      "Condition": {
+        "StringEquals": {"iam:PermissionsBoundary": "arn:aws:iam::ACCOUNT_ID:policy/RiskRunnerIngestBoundary"}
+      }
     },
     {
       "Sid": "PassFunctionRoles",

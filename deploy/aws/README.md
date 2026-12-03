@@ -22,6 +22,9 @@ GitHub Actions scans ──▶ EC2 web app ────────────�
 Follow [I. Moving an existing deployment to RDS and Lambda](#i-moving-an-existing-deployment-to-rds-and-lambda)
 instead of part A.
 
+**Updating a deployment made before the security update?** Do
+[J. Security update](#j-security-update-for-existing-deployments) **before** merging or deploying it.
+
 Contents: [Lessons learned](#lessons-learned-things-to-watch-out-for) ·
 [A. One-time setup](#a-one-time-setup) ·
 [B. Deploying](#b-deploying) ·
@@ -31,7 +34,8 @@ Contents: [Lessons learned](#lessons-learned-things-to-watch-out-for) ·
 [F. Troubleshooting](#f-troubleshooting) ·
 [G. Pausing, tearing down and rebuilding](#g-pausing-tearing-down-and-rebuilding) ·
 [H. Serverless ingestion](#h-serverless-ingestion-lambda) ·
-[I. Moving an existing deployment](#i-moving-an-existing-deployment-to-rds-and-lambda)
+[I. Moving an existing deployment](#i-moving-an-existing-deployment-to-rds-and-lambda) ·
+[J. Security update](#j-security-update-for-existing-deployments)
 
 ## Before you start
 
@@ -95,6 +99,25 @@ for them as you go. [F. Troubleshooting](#f-troubleshooting) has the fix for eac
   `repo:owner@OWNER_ID/repo@REPO_ID:…`. The permissions script (step 8) allows both. When in doubt, CloudTrail
   shows the exact subject GitHub sent.
 
+- **There are two separate uses of GitHub OIDC.** One lets *this* repo's workflow sign in to AWS.
+  The other lets *scanned* repos sign in to Risk Runner. Setting up one doesn't set up the other.
+- **Being able to create roles can mean being admin.** A role that may create other roles and choose
+  their permissions can give itself anything. The deploy role may only create roles limited by
+  `RiskRunnerIngestBoundary`, so run the permissions script before the first deploy.
+- **A tag isn't a fixed version.** `@v4` or `@main` can be changed to point at different code. Use
+  full commit hashes for actions in any job that has secrets or can sign in somewhere.
+
+- **A red check doesn't block a merge by itself.** It must be a required check in a ruleset
+  ([README: Security checks](../../README.md#security-checks)).
+- **A scan that reached nothing looks like a clean scan.** The ZAP job fails if it has no report or
+  never got past the login.
+
+- **Send one report per tool.** Risk Runner marks findings missing from a tool's newest report as fixed, so
+  two Trivy reports for one repository must be merged first
+  ([merge_reports.py](../../.github/scripts/merge_reports.py)). Giving each a different
+  `tool` name also works, but a problem in both reports is then listed, and scored, twice.
+- **Keep sign-in rights away from scanners.** Only the job that sends results has `id-token: write`.
+
 **Hostname and HTTPS**
 - **Use your own IP in the hostname.** Copying an example sslip.io name into the `DOMAIN`
   parameter makes Caddy request a certificate for someone else's IP. The app deploys fine, but
@@ -109,27 +132,43 @@ for them as you go. [F. Troubleshooting](#f-troubleshooting) has the fix for eac
 **Secrets and the server**
 - **Generated secrets change every time you run the commands.** Rerunning the step 5 block
   creates new tokens. Rerun only the line you mean to change.
-- **Let the scripts own the database settings.** `RDS_MASTER_PASSWORD` and
-  `RISK_RUNNER_DATABASE_URL` are written by `deploy/aws/database/deploy.sh`. Changing the password
+- **Let the scripts own the database settings.** `RDS_MASTER_PASSWORD`, `RDS_MASTER_URL`,
+  `RDS_APP_PASSWORD` and `RISK_RUNNER_DATABASE_URL` are written by `deploy/aws/database/deploy.sh`. Changing the password
   in the RDS console, or editing the URL by hand, locks the app out. To change the password, `put`
   a new `RDS_MASTER_PASSWORD` and run the workflow.
 - **Don't create the database in the RDS console.** The workflow creates `risk-runner` as a
   CloudFormation stack and fails if a database with that name already exists.
+- **The app isn't the database administrator.** It signs in as `risk_app`. The administrator `risk` is
+  only for the deploy scripts. Keep it out of `.env`, and keep IMDS limited to one hop (step 3), or
+  a hacked container could use the instance's role to read it.
+- **A shared token is everyone's token.** Whoever has the ingest token can upload for any repository,
+  including an empty report that marks all its findings fixed. That's why scanned repos use OIDC.
+- **An empty setting must mean "closed".** The server now refuses to start without credentials.
 - **Parameters are read only at deploy time.** After changing one, redeploy.
 - **Run server commands on the server.** Step 6 runs in Session Manager on the instance (the
   prompt shows `ubuntu@ip-…`), not in CloudShell. Paste one command at a time; two commands run
   together produce odd errors, such as git asking for a password on a public repo.
 
 **Scanned repositories**
-- **Secrets, not variables.** `RISK_RUNNER_URL` and `RISK_RUNNER_TOKEN` are read as
-  `secrets.…`. A variable with the same name arrives empty.
-- **The ingest token, not the API token.** The ingest token goes in scanned repos; the API
-  token goes in the dashboard. Copy both from the server's region, with no quotes or whitespace.
-- **The secrets alone do nothing.** The workflow must write a report file and run the upload step.
+- **Secrets, not variables.** `RISK_RUNNER_URL` is read as `secrets.…`. A variable with the same
+  name arrives empty.
+- **OIDC needs two things:** `id-token: write` in the workflow's `permissions`, and the repository or
+  its owner in `RISK_RUNNER_GITHUB_REPOSITORIES` on the server.
+- **Setting `permissions` removes the defaults.** Keep `contents: read` next to `id-token: write`, or
+  checkout fails.
+- **The server decides which branch is the default.** It's recorded on the first upload. If you
+  rename the branch, change it on the repository page too.
+- **The secret alone does nothing.** The workflow must write a report file and run the upload step.
 - **"Fail on findings" blocks the upload.** `semgrep --error` or Trivy `exit-code: 1` stops the
   job before a later upload step runs. Use `if: always()` or a separate report step.
 - **A green upload step can still have failed.** Uploads only warn by default. Read the step
   log, or set `fail-on-error: "true"`.
+- **A clean scan and a failed scan can look alike.** Both can have zero findings. Risk Runner only marks
+  SARIF findings fixed when the scan finished, so a broken scanner can't make a repository look safe.
+- **The tool's name is part of a finding's identity.** Changing the `tool` input, or a scanner's own name,
+  adds new findings. The ones under the old name stay open, because no newer scan has that name.
+- **Two tools, one problem, two findings.** Each tool keeps its own copy with its own status, so triage
+  both. Both count toward the risk score.
 - **Only the default branch counts.** Pull request and feature branch scans don't change findings.
 - **An empty dashboard usually means no token.** Click **Token** and paste the API token.
 
@@ -168,6 +207,8 @@ EC2 → Launch instance, in your chosen region:
   access to reach SSM.
 - **Security group:** allow HTTP (80) and HTTPS (443) from anywhere. You don't need port 22.
   Keep the default outbound rule (all traffic).
+- **Advanced details → Metadata version:** *V2 only (token required)*. **Metadata response hop
+  limit:** `1`. This stops containers from using the instance's AWS role.
 - **Advanced details → IAM instance profile:** the role from step 2. This is required. If you
   forget it, see [F. Troubleshooting](#f-troubleshooting).
 - **Advanced details → User data:** paste [user-data.sh](user-data.sh). It installs Docker and the AWS CLI.
@@ -207,6 +248,7 @@ put() { aws ssm put-parameter --region "$REGION" --type SecureString --overwrite
 put DOMAIN YOUR_DOMAIN
 put RISK_RUNNER_INGEST_TOKEN "$(openssl rand -hex 32)"
 put RISK_RUNNER_API_TOKEN "$(openssl rand -hex 32)"
+put RISK_RUNNER_GITHUB_REPOSITORIES GITHUB_OWNER   # who may upload results
 # Optional: Claude analysis
 # put RISK_RUNNER_AI_ENABLED true
 # put ANTHROPIC_API_KEY sk-ant-...
@@ -219,11 +261,14 @@ put RISK_RUNNER_API_TOKEN "$(openssl rand -hex 32)"
   certificate for a host that isn't your server and HTTPS fails.
 - **Don't rerun the whole block later.** It creates new tokens that scanned repos and the
   dashboard don't know about. To change a single value, run just its `put` line.
-- Every `/risk-runner/<NAME>` parameter becomes `NAME=value` in the server's `.env`, so any
-  `RISK_RUNNER_*` setting can be added the same way. Avoid `$` in values (Docker Compose expands it).
+- `RISK_RUNNER_GITHUB_REPOSITORIES` lists owners (all their repositories) and single `owner/repo`
+  names, separated by commas, for example `acme,me/juice-shop`. Only list owners you trust.
+- The **ingest token** can upload for any repository. Keep it for uploads by hand; don't put it in scanned repos.
+- `RISK_RUNNER_*`, `ANTHROPIC_API_KEY` and `DOMAIN` parameters are copied to the server's `.env`.
+  Anything else (such as the database administrator's password) is not. Avoid `$` in values (Docker Compose expands it).
 - Check what's stored: `aws ssm get-parameters-by-path --region "$REGION" --path /risk-runner --query 'Parameters[].Name'`.
   This should list at least `DOMAIN`, `RISK_RUNNER_INGEST_TOKEN` and `RISK_RUNNER_API_TOKEN`.
-  The first deploy adds `RDS_MASTER_PASSWORD` and `RISK_RUNNER_DATABASE_URL`; don't create those yourself.
+  The first deploy adds `RDS_MASTER_PASSWORD`, `RDS_MASTER_URL`, `RDS_APP_PASSWORD` and `RISK_RUNNER_DATABASE_URL`; don't create those yourself.
 
 ### 6. Clone the repo on the server
 Connect with EC2 → the instance → **Connect → Session Manager → Connect**. This opens a shell on
@@ -291,8 +336,8 @@ git clone https://github.com/GITHUB_OWNER/Risk-Runner.git ~/Risk-Runner
 cd ~/Risk-Runner && AWS_REGION=REGION INSTANCE_ID=INSTANCE_ID GITHUB_OWNER=GITHUB_OWNER ./deploy/aws/bootstrap-permissions.sh
 ```
 
-The script sets the role's trust policy (only workflows on `main` of your repo can use it) and
-creates these three inline policies. Don't create them by hand:
+The script sets the role's trust policy (only workflows on `main` of your repo can use it), creates
+the `RiskRunnerIngestBoundary` policy (the most that roles made by the workflow may ever do), and creates these three inline policies. Don't create them by hand:
 
 | Inline policy | From | Lets the workflow |
 |---|---|---|
@@ -332,8 +377,8 @@ GitHub → Risk-Runner → Actions → **Deploy to AWS** → **Run workflow** on
 
 | Job | What it does the first time |
 |---|---|
-| `database` | Creates the RDS database (about 10 minutes) and the `RDS_MASTER_PASSWORD` / `RISK_RUNNER_DATABASE_URL` parameters |
-| `migrate` | Prints *nothing to migrate (fresh install)* |
+| `database` | Creates the RDS database (about 10 minutes) and the database parameters |
+| `migrate` | Prints *nothing to migrate (fresh install)* and creates the app's limited database user, `risk_app` |
 | `deploy` | Builds and starts the server on the instance, then checks `https://YOUR_DOMAIN/api/health` |
 | `deploy-ingest` | Deploys the serverless ingest stack ([part H](#h-serverless-ingestion-lambda)); the run's **Summary** shows its URL |
 
@@ -353,9 +398,12 @@ directly in the terminal.
    ```
    It creates the `risk-runner-db` CloudFormation stack: a db.t4g.micro PostgreSQL 17 database
    named `risk-runner` in the instance's VPC, reachable only from the instance's security group,
-   encrypted, with 7-day backups and deletion protection. It also generates the password and
-   stores `/risk-runner/RDS_MASTER_PASSWORD` and `/risk-runner/RISK_RUNNER_DATABASE_URL`.
-2. **Server**, on the instance (Session Manager, `sudo -iu ubuntu`):
+   encrypted, with 7-day backups and deletion protection. It also generates the passwords and
+   stores the database parameters.
+2. **Server**, on the instance (Session Manager, `sudo -iu ubuntu`). Create the app's database user first:
+   ```bash
+   cd ~/Risk-Runner && AWS_REGION=REGION AWS_DEFAULT_REGION=REGION ./deploy/aws/database/setup-app-user.sh
+   ```
    ```bash
    cd ~/Risk-Runner && AWS_REGION=REGION ./deploy/deploy.sh
    ```
@@ -375,15 +423,18 @@ Later workflow runs find these already in place and leave them as they are.
 - The server's output appears in the "Server output" group of the *Deploy through SSM Run Command* step.
 - To undo a change, revert it on `main` and push; the workflow deploys the reverted version.
   Undoing the RDS and Lambda change has extra steps: see [Roll back](#roll-back-if-something-is-wrong).
-- To rotate the ingest or API token: `put` the new value, redeploy, then update every place that
-  uses it (`RISK_RUNNER_TOKEN` secrets in scanned repos, the dashboard's Token button). If you
+- To let another repository upload: add it to `RISK_RUNNER_GITHUB_REPOSITORIES`, then run the workflow.
+- To rotate the ingest or API token: `put` the new value, then run the workflow. Paste a new API token
+  into the dashboard's Token button. If you
   use serverless ingestion, redeploy that stack too ([part H](#h-serverless-ingestion-lambda)),
   since the Lambda gets the token at deploy time.
-- To change the database password: `put RDS_MASTER_PASSWORD "$(openssl rand -hex 24)"`, then run
-  the workflow. The `database` job changes it in RDS and updates the URL; the later jobs pick it up.
+- To change a database password: `put RDS_APP_PASSWORD "$(openssl rand -hex 24)"` (the app's) or
+  `put RDS_MASTER_PASSWORD "$(openssl rand -hex 24)"` (the administrator's), then run the workflow.
+  Changing the app's password interrupts the dashboard for a few minutes, until the `deploy` job finishes.
 
 Open `https://YOUR_DOMAIN`, click **Token** (top right), and paste the `RISK_RUNNER_API_TOKEN`
-value. Until you do, the dashboard stays empty, because the read API requires the token.
+value. Until you do, the dashboard stays empty, because the read API requires the token. The browser
+forgets it when you close the tab.
 
 The dashboard has three views:
 - **Overview:** portfolio risk, risk bands, the 30-day trend and the top findings.
@@ -397,23 +448,26 @@ The dashboard has three views:
 
 Do this in each repository whose scan results should appear in Risk Runner.
 
-### 1. Add two repository secrets
-In the scanned repository, go to Settings → Secrets and variables → Actions → **Secrets** tab
-(not Variables; the workflows read `secrets.…`):
+### 1. Let the repository upload
+Uploads sign in with **GitHub OIDC**: GitHub gives the workflow a short-lived signed token saying which
+repository and branch it is. No upload token is stored, and a repository can't upload for another one.
 
-| Secret | Value |
-|---|---|
-| `RISK_RUNNER_URL` | `https://YOUR_DOMAIN` |
-| `RISK_RUNNER_TOKEN` | the **ingest** token: `/risk-runner/RISK_RUNNER_INGEST_TOKEN` |
+1. **On the server:** the repository or its owner must be in `RISK_RUNNER_GITHUB_REPOSITORIES` (step 5).
+   After changing it, run the Deploy to AWS workflow.
+2. **In the scanned repository:** Settings → Secrets and variables → Actions → **Secrets** tab → add
+   `RISK_RUNNER_URL` with the value `https://YOUR_DOMAIN`. For
+   [serverless ingestion](#h-serverless-ingestion-lambda), add `RISK_RUNNER_INGEST_URL` instead.
+3. **In its workflow file**, at the top level (or in the job that uploads):
+   ```yaml
+   permissions:
+     contents: read
+     id-token: write
+   ```
 
-Use the ingest token here, not the API token. Paste only the 64 hex characters, with no quotes,
-spaces or line breaks, and copy it from the region your server uses.
-
-With [serverless ingestion](#h-serverless-ingestion-lambda), also add `RISK_RUNNER_INGEST_URL`
-(the stack's ingest URL) and pass it to the upload step as `ingest-url`. The token stays the same.
+Pull requests from forks can't upload, because GitHub doesn't give them an OIDC token.
 
 ### 2. Make the workflow produce a report and upload it
-Having the secrets isn't enough. Each scan job needs to:
+Having access isn't enough. Each scan job needs to:
 
 1. **Write a report file** in a supported format (SARIF, Trivy JSON, Grype JSON or ZAP JSON).
    Console output alone is not uploaded.
@@ -421,13 +475,14 @@ Having the secrets isn't enough. Each scan job needs to:
    ```yaml
    - name: Upload to Risk Runner
      if: always()        # still upload when the scanner fails the job on findings
-     uses: GITHUB_OWNER/Risk-Runner/action@main
+     uses: GITHUB_OWNER/Risk-Runner/action@RISK_RUNNER_COMMIT_SHA
      with:
        server-url: ${{ secrets.RISK_RUNNER_URL }}
-       token: ${{ secrets.RISK_RUNNER_TOKEN }}
        report: semgrep.sarif
        fail-on-error: "true"   # optional: make a rejected upload fail the step
    ```
+   Replace `RISK_RUNNER_COMMIT_SHA` with the full 40-character hash of a Risk-Runner commit you trust
+   (Risk-Runner → Commits → copy button). Using `@main` would run whatever is there next time.
 3. **Keep any "fail the build" behavior from blocking the upload.** Scanners set to fail on
    findings (`semgrep --error`, Trivy `exit-code: '1'`) stop later steps. Either give the upload
    `if: always()`, or generate the report in a separate non-failing step before the gating scan.
@@ -444,6 +499,10 @@ other branches and pull requests are recorded but don't change posture.
 #### Example: Semgrep (SAST) that still fails the build on findings
 
 ```yaml
+permissions:
+  contents: read
+  id-token: write
+
 jobs:
   semgrep:
     runs-on: ubuntu-latest
@@ -456,10 +515,9 @@ jobs:
       - run: semgrep scan --config p/default --sarif --output semgrep.sarif --metrics off --error
       - name: Upload to Risk Runner
         if: always()
-        uses: GITHUB_OWNER/Risk-Runner/action@main
+        uses: GITHUB_OWNER/Risk-Runner/action@RISK_RUNNER_COMMIT_SHA
         with:
           server-url: ${{ secrets.RISK_RUNNER_URL }}
-          token: ${{ secrets.RISK_RUNNER_TOKEN }}
           report: semgrep.sarif
           scan-type: sast
 ```
@@ -476,10 +534,9 @@ jobs:
           output: trivy.json
           exit-code: "0"
       - name: Upload to Risk Runner
-        uses: GITHUB_OWNER/Risk-Runner/action@main
+        uses: GITHUB_OWNER/Risk-Runner/action@RISK_RUNNER_COMMIT_SHA
         with:
           server-url: ${{ secrets.RISK_RUNNER_URL }}
-          token: ${{ secrets.RISK_RUNNER_TOKEN }}
           report: trivy.json
       - name: Fail on HIGH/CRITICAL
         uses: aquasecurity/trivy-action@v0.36.0
@@ -490,8 +547,9 @@ jobs:
           exit-code: "1"
 ```
 
-For a job with several images, give each report a different file name. Pin scanner actions to a
-version tag rather than `@master`.
+For a job with several images, merge the reports into one before uploading
+([merge_reports.py](../../.github/scripts/merge_reports.py)); separate uploads would mark each other's findings fixed. Pin scanner actions to a
+commit hash, as the example workflows do, rather than a tag or `@master`.
 
 More complete workflows: [examples/security-scan.yml](../../examples/security-scan.yml)
 (CodeQL, Trivy, ZAP) and [examples/juice-shop-security-scan.yml](../../examples/juice-shop-security-scan.yml).
@@ -519,10 +577,9 @@ inside the GitHub runner and scans `localhost`.
    cp ~/GitHub/Risk-Runner/action/action.yml .github/actions/risk-runner-upload/
    cp ~/GitHub/Risk-Runner/examples/juice-shop-security-scan.yml .github/workflows/risk-runner.yml
    ```
-3. Add the two secrets from [section C](#1-add-two-repository-secrets) to the fork:
+3. Let the fork upload ([section C](#1-let-the-repository-upload)) and add the secret:
    ```bash
    gh secret set RISK_RUNNER_URL --repo GITHUB_OWNER/juice-shop
-   gh secret set RISK_RUNNER_TOKEN --repo GITHUB_OWNER/juice-shop
    ```
 4. Commit and push to `master`. Semgrep (SAST), Trivy (SCA) and ZAP baseline (DAST) run and upload.
 
@@ -554,9 +611,24 @@ inside the GitHub runner and scans `localhost`.
 | Deploy workflow: *"not authorized to perform: ssm:SendCommand … because no identity-based policy allows"* | The deploy role's inline policy still says `INSTANCE_ID` (or has the wrong region or account). Fill it in and save. |
 | Health check: *"TLS connect error … tlsv1 alert internal error"* | Caddy has no certificate yet. On the instance, run `docker compose -f docker-compose.aws.yml logs caddy --tail 100`. A *"Timeout during connect"* for a different hostname or IP means `/risk-runner/DOMAIN` is wrong: fix it and redeploy. A timeout for your own IP means ports 80/443 are blocked. *rateLimited* means a Let's Encrypt limit: switch to `….nip.io` (update the parameter and the variable, then redeploy). If the log shows the certificate is still being obtained, wait and rerun. |
 | `nslookup` on an sslip.io name: *"Non-existent domain"* | Your local DNS is blocking it. Test with `nslookup <name> 8.8.8.8`. |
-| Upload warning: *"Invalid or missing bearer token"* | `RISK_RUNNER_TOKEN` isn't the server's current ingest token. Common causes: the API token was used, the value came from old parameters or another region, or extra quotes or whitespace were pasted. Re-copy it and rerun the scan. |
+| Upload warning: *"Invalid or missing bearer token"* | The server's log says why (*"Upload refused: …"*): `docker compose -f docker-compose.aws.yml logs risk-runner --tail 80`, or CloudWatch `/aws/lambda/risk-runner-ingest-api`. Usually the repository isn't in `RISK_RUNNER_GITHUB_REPOSITORIES`, that parameter was changed without redeploying, or the workflow still sends an old `token:`. |
+| Upload warning: *"no token, and the job can't use OIDC"* | Add `id-token: write` (and `contents: read`) to the workflow's `permissions`. Pull requests from forks can't upload. |
+| Upload warning: *"This token is for … and can't upload results for another repository"* | Remove the `repository:` input from the upload step. |
+| Server log: *"GitHub token not accepted: Audience doesn't match"* | The step's `audience` must equal the server's `RISK_RUNNER_GITHUB_OIDC_AUDIENCE`. Both default to `risk-runner`. |
+| Scans run, but findings don't change after the default branch was renamed | Set the new name on the repository page in the dashboard. |
+| App won't start: *"set RISK_RUNNER_API_TOKEN"* or *"must be a random value"* | Set the named parameter to `openssl rand -hex 32` and redeploy. On your own computer, use `RISK_RUNNER_DEV=true` instead. |
+| `deploy-ingest` job: *"not authorized to perform: iam:CreateRole"* or *"iam:PutRolePermissionsBoundary"* | `RiskRunnerIngestBoundary` or the new deploy policy is missing. Run step 8's permissions script, then rerun the job. |
+| `migrate` job: *"ParameterNotFound"* for `RDS_MASTER_URL` | The `database` job hasn't run with this version. Run the whole workflow. |
+| App log: *"password authentication failed for user risk_app"* | The user's password wasn't updated. Run the whole workflow; its `migrate` job sets it. |
+| App log: *"certificate verify failed"* or *"root certificate file … does not exist"* | The URL has `sslmode=verify-full`. For a database other than RDS, add `&sslrootcert=system` to the URL, or the path of its CA file. |
+| On your own computer, another machine can't open the dashboard | Intended: it only listens on your machine. Use the HTTPS setup, or set `RISK_RUNNER_HOST=0.0.0.0` together with tokens. |
 | Upload warning: *"report not found"* | The scanner didn't write the file named in `report:`. Check the scanner's output flags and that both steps run in the same job. |
 | Scans run but nothing appears in the dashboard | Check the upload step's log for warnings (uploads stay green by default), check that the push went to the default branch, and check that the dashboard Token is set. |
+| Fixed SARIF findings stay open | Check that the scan ran on the default branch and finished. In the SARIF file, `results` must be a list (it can be empty) and `executionSuccessful` must not be `false`. The tool name must also be the same as before. |
+| The same problem is listed twice | Two tools reported it (check the tool on each finding). Triage both, or stop uploading one tool. |
+| Old findings stay open after a tool was renamed | No newer scan has the old name. Set the upload step's `tool` input back to the old name and scan `main` again, or triage them. |
+| Upload fails with a server error (500), and the log shows *"UNIQUE constraint failed"* or *"duplicate key value … fingerprint"* | The server is older than the fix for two tools reporting one problem. Deploy the newest version, then rerun the scan. |
+| Many Semgrep findings become fixed right after an update | Expected once: older versions ignored clean SARIF scans. The next clean scan of the default branch catches up. |
 | *"AI analysis is disabled"* | Optional feature: add `RISK_RUNNER_AI_ENABLED=true` and `ANTHROPIC_API_KEY` parameters (step 5), then redeploy. |
 
 ## G. Pausing, tearing down and rebuilding
@@ -621,7 +693,7 @@ Findings come back on the next scans; triage decisions and business context must
 4. Update the `EC2_INSTANCE_ID` variable and rerun `bootstrap-permissions.sh` (step 8) with the new `INSTANCE_ID`.
 5. Re-enable the **Deploy to AWS** workflow and run it on `main` (step 10). It creates the
    database again and deploys the server and the serverless stack. The tokens are unchanged, so
-   the scanned repositories' `RISK_RUNNER_TOKEN` and your dashboard Token still work.
+   your dashboard Token still works.
 6. To get the old data back, restore the final snapshot afterwards (RDS → Snapshots → Restore
    creates a separate database; copy the data over with `pg_dump`/`pg_restore` as in
    `deploy/aws/migrate-to-rds.sh`).
@@ -634,9 +706,9 @@ Tear down as above, then:
   aws ssm delete-parameters --region REGION --names $(aws ssm get-parameters-by-path --region REGION --path /risk-runner --query 'Parameters[].Name' --output text)
   ```
 - Delete the `risk-runner-artifacts-ACCOUNT_ID-REGION` S3 bucket (serverless deploy packages).
-- Delete both IAM roles and, if nothing else uses it, the `token.actions.githubusercontent.com` identity provider.
+- Delete both IAM roles, the `RiskRunnerIngestBoundary` policy and, if nothing else uses it, the `token.actions.githubusercontent.com` identity provider.
 - Delete the `AWS_REGION`, `AWS_DEPLOY_ROLE_ARN`, `EC2_INSTANCE_ID`, `DOMAIN` and `SERVERLESS_INGEST` variables.
-- Remove the `RISK_RUNNER_URL`, `RISK_RUNNER_INGEST_URL` and `RISK_RUNNER_TOKEN` secrets and the upload steps from scanned repositories.
+- Remove the `RISK_RUNNER_URL` and `RISK_RUNNER_INGEST_URL` secrets (and an old `RISK_RUNNER_TOKEN`) and the upload steps from scanned repositories.
 
 ## H. Serverless ingestion (Lambda)
 
@@ -669,11 +741,11 @@ The **Deploy to AWS** workflow deploys the stack on every run (the `deploy-inges
 summary page shows the ingest URL and the `gh secret set` command for step 3. To skip it, set
 `gh variable set SERVERLESS_INGEST --body false`.
 
-The script reads `RISK_RUNNER_DATABASE_URL` and `RISK_RUNNER_INGEST_TOKEN` from Parameter Store,
+The script reads `RISK_RUNNER_DATABASE_URL`, `RISK_RUNNER_INGEST_TOKEN` and
+`RISK_RUNNER_GITHUB_REPOSITORIES` from Parameter Store,
 finds the VPC, subnets and security group from the RDS instance, builds the Lambda package and
-deploys the `risk-runner-ingest` stack. The first deploy takes about 5 minutes. If you change the
-ingest token or the database URL, run the workflow again: the functions get both values at
-deploy time.
+deploys the `risk-runner-ingest` stack. The first deploy takes about 5 minutes. If you change one of them,
+run the workflow again: the functions get the values at deploy time.
 
 ### 2. Deploying it by hand (optional)
 From CloudShell, with the repo cloned as in step 8:
@@ -698,10 +770,9 @@ gh secret set RISK_RUNNER_INGEST_URL --repo OWNER/REPO --body https://abc123.exe
 ```yaml
 - name: Upload to Risk Runner
   if: always()
-  uses: GITHUB_OWNER/Risk-Runner/action@main
+  uses: GITHUB_OWNER/Risk-Runner/action@RISK_RUNNER_COMMIT_SHA
   with:
     ingest-url: ${{ secrets.RISK_RUNNER_INGEST_URL }}
-    token: ${{ secrets.RISK_RUNNER_TOKEN }}
     report: trivy.json
 ```
 
@@ -722,7 +793,7 @@ and the results appear on the dashboard when they're done.
 | `deploy.sh`: *"DBInstanceNotFound"* | The database isn't named `risk-runner`, or it's in another region. Set `DB_INSTANCE_ID=<name>` before the command. |
 | `deploy.sh`: *"uv: command not found"* | Run the uv install line, or `source ~/.local/bin/env` in a new CloudShell session. |
 | Stack fails on `S3GatewayEndpoint`: *"route table … already has a route with destination-prefix-list-id"* | The VPC already has an S3 gateway endpoint for some route tables. Add those route tables to it instead (VPC → Endpoints), then rerun. |
-| Upload warning: *"ingest endpoint rejected the upload: {"detail":"Invalid or missing bearer token"}"* | `RISK_RUNNER_TOKEN` doesn't match the token the stack was deployed with. If you rotated it, rerun `deploy.sh`. |
+| Upload warning: *"ingest endpoint rejected the upload: {"detail":"Invalid or missing bearer token"}"* | See the same message in [F. Troubleshooting](#f-troubleshooting). After changing `RISK_RUNNER_GITHUB_REPOSITORIES` or the ingest token, rerun `deploy.sh`. |
 | Upload stays *queued*; processor log shows a timeout connecting to RDS | The processor's security group rule is missing. Rerun `deploy.sh`. If the database has several security groups, check that the first one listed in RDS is attached to it. |
 | Upload stays *queued*; processor log is empty | Check the queue (messages in flight or in the DLQ) and that the bucket's event notification points at the queue (S3 → bucket → Properties → Event notifications). |
 | Upload warning: *"report was rejected: …"* | The report isn't a supported format. Same causes as a 422 from the web server. |
@@ -761,7 +832,7 @@ GitHub → Risk-Runner → Actions → **Deploy to AWS** → **Run workflow** on
 
 | Job | What it does | Typical time |
 |---|---|---|
-| `database` | Creates the RDS database and the `RDS_MASTER_PASSWORD` / `RISK_RUNNER_DATABASE_URL` parameters | ~10 min first time |
+| `database` | Creates the RDS database and the database parameters | ~10 min first time |
 | `migrate` | On the instance: dumps the old Postgres container and restores it into RDS, then prints row counts from both. Skips if RDS already has data. | ~1 min |
 | `deploy` | Checks out the commit on the instance, starts the new version (no Postgres container) and runs the health check | ~5 min |
 | `deploy-ingest` | Deploys the Lambda stack. The run's **Summary** shows the ingest URL | ~5 min |
@@ -771,14 +842,13 @@ Check the result:
 - The dashboard still shows your repositories, findings, triage decisions and business context.
 
 ### 3. Try serverless ingestion on one repository
-In a scanned repository: add the `RISK_RUNNER_INGEST_URL` secret with the command from the run's
+First let it upload ([section C](#1-let-the-repository-upload)). In a scanned repository: add the `RISK_RUNNER_INGEST_URL` secret with the command from the run's
 Summary, and change its upload step to
 
 ```yaml
-uses: GITHUB_OWNER/Risk-Runner/action@main
+uses: GITHUB_OWNER/Risk-Runner/action@RISK_RUNNER_COMMIT_SHA
 with:
   ingest-url: ${{ secrets.RISK_RUNNER_INGEST_URL }}
-  token: ${{ secrets.RISK_RUNNER_TOKEN }}
   report: …
 ```
 
@@ -788,18 +858,19 @@ still use `server-url` keep working.
 ### Doing it by hand instead
 The same scripts work without the workflow, one at a time: `deploy/aws/database/deploy.sh` in
 CloudShell ([Deploying by hand](#deploying-by-hand-instead-optional)), then on the instance (Session Manager, `sudo -iu ubuntu`, `cd ~/Risk-Runner`):
-`git fetch origin && git show origin/main:deploy/aws/migrate-to-rds.sh | AWS_REGION=REGION bash`,
-then `git checkout main && git pull && AWS_REGION=REGION ./deploy/deploy.sh`, and part H
+`git fetch origin && git checkout main && git pull`, then with
+`export AWS_REGION=REGION AWS_DEFAULT_REGION=REGION`: `./deploy/aws/migrate-to-rds.sh`,
+`./deploy/aws/database/setup-app-user.sh` and `./deploy/deploy.sh`, and part H
 step 2 for the Lambda stack.
 
 To look inside the RDS database from the instance:
 
 ```bash
-PGURL=$(aws ssm get-parameter --region REGION --with-decryption --name /risk-runner/RISK_RUNNER_DATABASE_URL --query Parameter.Value --output text | sed 's/+psycopg//')
+PGURL=$(aws ssm get-parameter --region REGION --with-decryption --name /risk-runner/RDS_MASTER_URL --query Parameter.Value --output text)
 ```
 
 ```bash
-docker run --rm -it --network host postgres:17 psql "$PGURL"
+docker run --rm -it --network host -v ~/Risk-Runner/deploy/aws/database/rds-ca.pem:/rds-ca.pem:ro postgres:17 psql "$PGURL&sslrootcert=/rds-ca.pem"
 ```
 
 Then for example `select count(*) from findings;`.
@@ -833,7 +904,7 @@ The push runs the old workflow, which starts the old Postgres container again.
 After a week or two on RDS, on the instance:
 
 ```bash
-docker volume rm risk-runner_pgdata && rm ~/risk_runner-*.dump
+docker volume rm risk-runner_pgdata && rm -f ~/risk_runner-*.dump
 ```
 
 ```bash
@@ -841,3 +912,68 @@ aws ssm delete-parameter --region REGION --name /risk-runner/POSTGRES_PASSWORD
 ```
 
 Optionally move the instance to a smaller type (part G).
+
+## J. Security update for existing deployments
+
+Do these steps in order. Scans keep working throughout, because the old shared token stays valid until step 5.
+
+### 1. Update the permissions, before merging
+In CloudShell, using the security update's branch. Don't add `BRANCH=` to the second command: leaving
+it out also removes deploy access from any branch you allowed earlier.
+
+```bash
+cd ~/Risk-Runner && git fetch origin && git checkout fix/security-hardening && git pull
+```
+
+```bash
+AWS_REGION=REGION INSTANCE_ID=INSTANCE_ID GITHUB_OWNER=GITHUB_OWNER ./deploy/aws/bootstrap-permissions.sh
+```
+
+**If you skip this**, the `deploy-ingest` job fails with *"not authorized"*.
+
+### 2. Say who may upload, and protect the instance's role
+
+```bash
+aws ssm put-parameter --region REGION --type SecureString --overwrite --name /risk-runner/RISK_RUNNER_GITHUB_REPOSITORIES --value GITHUB_OWNER
+```
+
+```bash
+aws ec2 modify-instance-metadata-options --region REGION --instance-id INSTANCE_ID --http-tokens required --http-put-response-hop-limit 1
+```
+
+### 3. Merge to `main`
+The workflow deploys by itself. The `migrate` job creates the `risk_app` database user and the app
+switches to it. Check that all jobs are green and that the dashboard still shows your data. You need
+to paste the dashboard token again.
+
+### 4. Move each scanned repository to OIDC
+1. Add `id-token: write` next to `contents: read` under `permissions`.
+2. Change the upload step to `GITHUB_OWNER/Risk-Runner/action@RISK_RUNNER_COMMIT_SHA` (use the merge
+   commit's hash) and remove its `token:` line. For a copied action (Juice Shop), copy `action.yml` again.
+3. Push, and check that the upload step works.
+4. Delete the repository's `RISK_RUNNER_TOKEN` secret.
+
+Check each repository's default branch on its dashboard page. Uploads can't change it any more.
+
+### 5. Replace the old shared token
+**Until you do this, anyone with the old token can still change any repository's findings.**
+
+```bash
+aws ssm put-parameter --region REGION --type SecureString --overwrite --name /risk-runner/RISK_RUNNER_INGEST_TOKEN --value "$(openssl rand -hex 32)"
+```
+
+Then run **Deploy to AWS** on `main`.
+
+### 6. Delete old database copies
+On the instance, as `ubuntu`, once you're sure you don't need them:
+
+```bash
+rm -f ~/risk_runner-*.dump
+```
+
+### Undoing it
+Revert the merge on `main`. The old server works with the new database user's tables. The
+`deploy-ingest` job will fail, because the workflow isn't allowed to remove a permissions boundary:
+set `SERVERLESS_INGEST` to `false`, or delete the `risk-runner-ingest` stack and then rerun the
+*old* version of the permissions script before deploying again. If you rotated the token in step 5,
+put the new one in the scanned repositories, and use the old version of the action there.

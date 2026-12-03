@@ -22,6 +22,8 @@ services:
     build: .
     restart: unless-stopped
     env_file: .env
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     environment:
       RISK_RUNNER_DATABASE_URL: ${RISK_RUNNER_DATABASE_URL:?set RISK_RUNNER_DATABASE_URL in .env}
       RISK_RUNNER_CORS_ORIGINS: '["https://${DOMAIN}"]'

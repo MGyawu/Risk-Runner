@@ -1,12 +1,15 @@
 # Deploys Risk Runner to AWS on every push to main (after tests pass), or on demand
 # (Actions > Deploy to AWS > Run workflow, which also lets you pick a branch to try).
 #
+# Actions are pinned to commit hashes, so a hijacked tag can't run code with AWS access.
+#
 #   test ─▶ database ─▶ migrate ─▶ deploy (EC2 web server + health check)
-#              └──────▶ deploy-ingest (S3 + SQS + Lambda)
+#                          └─────▶ deploy-ingest (S3 + SQS + Lambda)
 #
 # Every job is safe to rerun and does nothing when there's nothing to change:
 # - database:      creates/updates the RDS stack (deploy/aws/database) and the database URL parameter.
-# - migrate:       copies data from the old Postgres container into RDS, once (deploy/aws/migrate-to-rds.sh).
+# - migrate:       copies data from the old Postgres container into RDS, once (deploy/aws/migrate-to-rds.sh),
+#                  and creates the app's limited database user (database/setup-app-user.sh).
 # - deploy:        checks out this commit on the instance and runs deploy/deploy.sh, through SSM.
 # - deploy-ingest: deploys the serverless ingest stack (deploy/aws/serverless).
 #
@@ -54,8 +57,8 @@ jobs:
       contents: read
       id-token: write # lets the job request a GitHub OIDC token for AWS
     steps:
-      - uses: actions/checkout@v4
-      - uses: aws-actions/configure-aws-credentials@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
@@ -70,18 +73,22 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: aws-actions/configure-aws-credentials@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
-      - name: Copy data from the old Postgres container into RDS (once)
+      - name: Copy old data into RDS (once) and set up the app's database user
         env:
           SHA: ${{ github.sha }}
         run: |
-          # Runs this commit's script without checking it out, so the old app keeps running until
+          # Runs this commit's scripts without checking it out, so the old app keeps running until
           # the data is copied.
-          script="sudo -u ubuntu -H bash -c 'set -e; cd $APP_DIR; git fetch --quiet origin; git show $SHA:deploy/aws/migrate-to-rds.sh | AWS_REGION=$AWS_REGION AWS_DEFAULT_REGION=$AWS_REGION APP_DIR=$APP_DIR bash'"
+          vars="AWS_REGION=$AWS_REGION AWS_DEFAULT_REGION=$AWS_REGION APP_DIR=$APP_DIR"
+          steps="set -e; cd $APP_DIR; git fetch --quiet origin; tmp=\$(mktemp -d); trap \"rm -rf \$tmp\" EXIT"
+          steps="$steps; git archive $SHA deploy/aws | tar -x -C \$tmp; cd \$tmp/deploy/aws"
+          steps="$steps; export $vars RDS_CA_FILE=\$tmp/deploy/aws/database/rds-ca.pem; ./migrate-to-rds.sh; ./database/setup-app-user.sh"
+          script="sudo -u ubuntu -H bash -c '$steps'"
           ./deploy/aws/ssm-run.sh "Risk Runner migrate ${SHA:0:7}" "$script"
 
   deploy:
@@ -92,8 +99,8 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: aws-actions/configure-aws-credentials@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
@@ -107,7 +114,7 @@ jobs:
         run: curl -fsS --retry 10 --retry-delay 6 --retry-all-errors "https://${{ vars.DOMAIN }}/api/health"
 
   deploy-ingest:
-    needs: database
+    needs: migrate # creates the database user the functions sign in as
     if: vars.SERVERLESS_INGEST != 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -115,9 +122,9 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
-      - uses: aws-actions/configure-aws-credentials@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+      - uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
         with:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}

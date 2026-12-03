@@ -1,5 +1,7 @@
 # Example: copy into a repository you want scanned, as .github/workflows/security-scan.yml.
-# Requires secrets RISK_RUNNER_URL and RISK_RUNNER_TOKEN.
+# Requires the secret RISK_RUNNER_URL, and this repository (or its owner) in the server's
+# RISK_RUNNER_GITHUB_REPOSITORIES. Replace RISK_RUNNER_COMMIT_SHA with a commit of Risk-Runner you
+# have reviewed (the full 40-character hash), so later changes can't run here unnoticed.
 # Scans run on pushes to the default branch (which updates posture) and weekly.
 name: Security scan
 
@@ -12,52 +14,50 @@ on:
 
 permissions:
   contents: read
+  id-token: write # signs in to Risk Runner with GitHub OIDC (no stored token)
   security-events: write
 
 jobs:
   sast:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: github/codeql-action/init@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: github/codeql-action/init@74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6 # v3
         with:
           languages: javascript-typescript
-      - uses: github/codeql-action/analyze@v3
+      - uses: github/codeql-action/analyze@74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6 # v3
         with:
           output: codeql-results
-      - uses: MGyawu/Risk-Runner/action@main
+      - uses: MGyawu/Risk-Runner/action@RISK_RUNNER_COMMIT_SHA
         with:
           server-url: ${{ secrets.RISK_RUNNER_URL }}
-          token: ${{ secrets.RISK_RUNNER_TOKEN }}
           report: codeql-results/javascript.sarif
           scan-type: sast
 
   sca:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: aquasecurity/trivy-action@v0.36.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: fs
           format: json
           output: trivy.json
-      - uses: MGyawu/Risk-Runner/action@main
+      - uses: MGyawu/Risk-Runner/action@RISK_RUNNER_COMMIT_SHA
         with:
           server-url: ${{ secrets.RISK_RUNNER_URL }}
-          token: ${{ secrets.RISK_RUNNER_TOKEN }}
           report: trivy.json
 
   dast:
     runs-on: ubuntu-latest
     steps:
-      - uses: zaproxy/action-baseline@v0.14.0
+      - uses: zaproxy/action-baseline@7c4deb10e6261301961c86d65d54a516394f9aed # v0.14.0
         with:
           target: https://staging.example.com
           cmd_options: "-J report_json.json"
           allow_issue_writing: false
           fail_action: false
-      - uses: MGyawu/Risk-Runner/action@main
+      - uses: MGyawu/Risk-Runner/action@RISK_RUNNER_COMMIT_SHA
         with:
           server-url: ${{ secrets.RISK_RUNNER_URL }}
-          token: ${{ secrets.RISK_RUNNER_TOKEN }}
           report: report_json.json
