@@ -107,6 +107,11 @@ for them as you go. [F. Troubleshooting](#f-troubleshooting) has the fix for eac
 - **A tag isn't a fixed version.** `@v4` or `@main` can be changed to point at different code. Use
   full commit hashes for actions in any job that has secrets or can sign in somewhere.
 
+- **A red check doesn't block a merge by itself.** It must be a required check in a ruleset
+  ([README: Security checks](../../README.md#security-checks)).
+- **A scan that reached nothing looks like a clean scan.** The ZAP job fails if it has no report or
+  never got past the login.
+
 **Hostname and HTTPS**
 - **Use your own IP in the hostname.** Copying an example sslip.io name into the `DOMAIN`
   parameter makes Caddy request a certificate for someone else's IP. The app deploys fine, but

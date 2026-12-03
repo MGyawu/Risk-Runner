@@ -101,6 +101,36 @@ Threat intel refreshes after each ingest that references CVEs, and every `RISK_R
 
 Set `RISK_RUNNER_AI_ENABLED=true` and Anthropic credentials (`ANTHROPIC_API_KEY`). Then click **Run analysis** on a repository page, or call `POST /api/v1/repos/{id}/analyze`. Claude (`claude-opus-5-5` by default) reviews the top open findings against the business context. It returns a per-finding adjustment, clamped to ±15 points, with a rationale, plus a prioritized remediation summary. Scanner text is passed as data, and the bounded adjustment limits what a prompt injection hidden in code or scanner output could do. Requests use structured JSON output and server-side refusal fallbacks. Analysis is on-demand to keep costs predictable.
 
+## Security checks
+
+Every pull request to `main` runs [three scans](.github/workflows/security.yml):
+
+| Check | Scans | Fails on |
+|---|---|---|
+| `Semgrep` | Our code | `ERROR` findings (Semgrep's highest level) |
+| `Trivy` | Dependencies and the Docker image | High or critical vulnerabilities that have a fixed version |
+| `ZAP` | The running app, attacked inside the GitHub runner | High alerts |
+
+Semgrep and ZAP findings are problems in our own code, so they always count as fixable.
+
+**Turn on blocking (once, needs repo admin).** A failed check doesn't stop a merge by itself. After the
+checks have run on one pull request, go to Settings → Rules → Rulesets → **New branch ruleset**:
+
+1. Set enforcement to **Active** and the target to the **default branch**. Leave the bypass list empty.
+2. Turn on **Require a pull request before merging**, so nobody can push straight to `main`.
+3. Turn on **Require status checks to pass** and add `Semgrep`, `Trivy` and `ZAP` (source: GitHub Actions).
+   Add CI's `backend` and `frontend` too, to block on failing tests.
+
+| Problem | Fix |
+|---|---|
+| A check fails but **Merge** still works | The ruleset isn't active, the check isn't in it, or you're on its bypass list. |
+| A check waits forever | Its name in the ruleset doesn't match the job's name, or the workflow file isn't on the pull request's branch. |
+| Trivy fails on a pull request that didn't touch dependencies | A new vulnerability was published. Update the package it names. For the Docker image, rerun the job first: each build installs the latest system fixes. |
+| ZAP fails at *"Check that ZAP got past the login"* | ZAP only saw login errors, so its result can't be trusted. Check the token steps in the workflow. |
+| Semgrep is wrong | Add `# nosemgrep: rule-id` with a reason on that line, so a reviewer sees it. |
+
+A pull request can edit these workflow files, so review any change under `.github/`.
+
 ## Configuration
 
 All settings are environment variables prefixed `RISK_RUNNER_` (see [.env.example](.env.example) and [config.py](backend/src/risk_runner/config.py)).
