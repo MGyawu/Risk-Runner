@@ -21,18 +21,36 @@ def _location_key(res: dict, region: dict) -> str | None:
     return ""
 
 
+def sarif_tools(doc: dict) -> dict[str, bool]:
+    """Every tool in the report, and whether all its runs finished.
+
+    An empty `results` list means a clean scan. A missing or null one means nothing was scanned, and a
+    run can also say that it failed.
+    """
+    tools: dict[str, bool] = {}
+    for run in doc.get("runs", []):
+        name = _tool_name(run)
+        failed = any(i.get("executionSuccessful") is False for i in run.get("invocations") or [])
+        tools[name] = tools.get(name, True) and isinstance(run.get("results"), list) and not failed
+    return tools
+
+
+def _tool_name(run: dict) -> str:
+    return run.get("tool", {}).get("driver", {}).get("name", "sarif")
+
+
 def parse_sarif(doc: dict, scan_type: str) -> list[ParsedFinding]:
     findings: list[ParsedFinding] = []
     for run in doc.get("runs", []):
         driver = run.get("tool", {}).get("driver", {})
-        tool = driver.get("name", "sarif")
+        tool = _tool_name(run)
         rules = {r.get("id"): r for r in driver.get("rules", []) or []}
         # Rules in extensions (CodeQL query packs)
         for ext in run.get("tool", {}).get("extensions", []) or []:
             for r in ext.get("rules", []) or []:
                 rules.setdefault(r.get("id"), r)
 
-        for res in run.get("results", []):
+        for res in run.get("results") or []:
             rule_id = res.get("ruleId") or res.get("rule", {}).get("id")
             rule = rules.get(rule_id, {})
             if rule_id is None and "ruleIndex" in res:

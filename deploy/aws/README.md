@@ -114,8 +114,8 @@ for them as you go. [F. Troubleshooting](#f-troubleshooting) has the fix for eac
 
 - **Send one report per tool.** Risk Runner marks findings missing from a tool's newest report as fixed, so
   two Trivy reports for one repository must be merged first
-  ([merge_reports.py](../../.github/scripts/merge_reports.py)). Different `tool` names don't help: a
-  finding in both reports makes the second upload fail.
+  ([merge_reports.py](../../.github/scripts/merge_reports.py)). Giving each a different
+  `tool` name also works, but a problem in both reports is then listed, and scored, twice.
 - **Keep sign-in rights away from scanners.** Only the job that sends results has `id-token: write`.
 
 **Hostname and HTTPS**
@@ -163,6 +163,12 @@ for them as you go. [F. Troubleshooting](#f-troubleshooting) has the fix for eac
   job before a later upload step runs. Use `if: always()` or a separate report step.
 - **A green upload step can still have failed.** Uploads only warn by default. Read the step
   log, or set `fail-on-error: "true"`.
+- **A clean scan and a failed scan can look alike.** Both can have zero findings. Risk Runner only marks
+  SARIF findings fixed when the scan finished, so a broken scanner can't make a repository look safe.
+- **The tool's name is part of a finding's identity.** Changing the `tool` input, or a scanner's own name,
+  adds new findings. The ones under the old name stay open, because no newer scan has that name.
+- **Two tools, one problem, two findings.** Each tool keeps its own copy with its own status, so triage
+  both. Both count toward the risk score.
 - **Only the default branch counts.** Pull request and feature branch scans don't change findings.
 - **An empty dashboard usually means no token.** Click **Token** and paste the API token.
 
@@ -618,6 +624,11 @@ inside the GitHub runner and scans `localhost`.
 | On your own computer, another machine can't open the dashboard | Intended: it only listens on your machine. Use the HTTPS setup, or set `RISK_RUNNER_HOST=0.0.0.0` together with tokens. |
 | Upload warning: *"report not found"* | The scanner didn't write the file named in `report:`. Check the scanner's output flags and that both steps run in the same job. |
 | Scans run but nothing appears in the dashboard | Check the upload step's log for warnings (uploads stay green by default), check that the push went to the default branch, and check that the dashboard Token is set. |
+| Fixed SARIF findings stay open | Check that the scan ran on the default branch and finished. In the SARIF file, `results` must be a list (it can be empty) and `executionSuccessful` must not be `false`. The tool name must also be the same as before. |
+| The same problem is listed twice | Two tools reported it (check the tool on each finding). Triage both, or stop uploading one tool. |
+| Old findings stay open after a tool was renamed | No newer scan has the old name. Set the upload step's `tool` input back to the old name and scan `main` again, or triage them. |
+| Upload fails with a server error (500), and the log shows *"UNIQUE constraint failed"* or *"duplicate key value … fingerprint"* | The server is older than the fix for two tools reporting one problem. Deploy the newest version, then rerun the scan. |
+| Many Semgrep findings become fixed right after an update | Expected once: older versions ignored clean SARIF scans. The next clean scan of the default branch catches up. |
 | *"AI analysis is disabled"* | Optional feature: add `RISK_RUNNER_AI_ENABLED=true` and `ANTHROPIC_API_KEY` parameters (step 5), then redeploy. |
 
 ## G. Pausing, tearing down and rebuilding

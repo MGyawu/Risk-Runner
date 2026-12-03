@@ -74,7 +74,7 @@ Things to get right in each scanned repository (details in [deploy/aws/README.md
 | Grype JSON | `grype -o json` | `sca` |
 | ZAP JSON | `zap-baseline.py -J report.json` | `dast` |
 
-**Lifecycle.** Posture tracks the default branch. A default-branch scan opens new findings, reopens regressions, and marks findings that disappeared as fixed (per tool and scan type). Scans of other branches are recorded but don't change findings. Findings that are triaged as *accepted* or *false positive* stay that way.
+**Lifecycle.** Posture tracks the default branch. A default-branch scan opens new findings, reopens regressions, and marks findings that disappeared as fixed (per tool and scan type). A clean SARIF scan (an empty `results` list) marks all of that tool's findings as fixed. A SARIF scan that failed, or has no `results`, marks nothing as fixed. Scans of other branches are recorded but don't change findings. Findings that are triaged as *accepted* or *false positive* stay that way.
 
 ## Scoring
 
