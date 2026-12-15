@@ -3,6 +3,7 @@
 import logging
 import time
 from collections.abc import Iterable
+from datetime import UTC, datetime, timedelta
 
 import httpx
 from sqlalchemy import select
@@ -14,6 +15,8 @@ from .models import CveIntel, utcnow
 log = logging.getLogger(__name__)
 EPSS_BATCH = 100
 NVD_MAX_PER_RUN = 50
+# New CVEs often have no CVSS score at NVD yet ("awaiting analysis"), so ask again later.
+NVD_RETRY_AFTER = timedelta(hours=24)
 
 
 def _client() -> httpx.Client:
@@ -54,8 +57,18 @@ def fetch_nvd_cvss(cve: str, client: httpx.Client) -> tuple[float | None, str | 
     return None, None
 
 
+def _needs_nvd(row: CveIntel, now: datetime) -> bool:
+    if row.nvd_fetched_at is None:
+        return True
+    fetched = row.nvd_fetched_at if row.nvd_fetched_at.tzinfo else row.nvd_fetched_at.replace(tzinfo=UTC)
+    return row.cvss_score is None and now - fetched >= NVD_RETRY_AFTER
+
+
 def refresh_intel(session: Session, cves: Iterable[str], *, include_nvd: bool = True) -> int:
-    """Refresh EPSS + KEV for the given CVEs and fill missing CVSS from NVD. Returns rows updated."""
+    """Refresh EPSS + KEV for the given CVEs and fill missing CVSS from NVD (retried daily until scored).
+
+    Returns rows updated.
+    """
     cves = sorted({c.upper() for c in cves if c})
     if not cves:
         return 0
@@ -84,8 +97,13 @@ def refresh_intel(session: Session, cves: Iterable[str], *, include_nvd: bool = 
             log.warning("KEV fetch failed: %s", e)
 
         if include_nvd:
-            # NVD is heavily rate limited (5 req/30s without a key); only fetch what we've never fetched.
-            todo = [r for r in existing.values() if r.nvd_fetched_at is None][:NVD_MAX_PER_RUN]
+            # NVD is heavily rate limited (5 req/30s without a key): fetch CVEs we've never fetched first,
+            # then retry ones NVD had no score for, at most once per NVD_RETRY_AFTER.
+            now = utcnow()
+            todo = sorted(
+                (r for r in existing.values() if _needs_nvd(r, now)),
+                key=lambda r: r.nvd_fetched_at is not None,
+            )[:NVD_MAX_PER_RUN]
             delay = 0.7 if settings.nvd_api_key else 6.5
             for idx, row in enumerate(todo):
                 try:
